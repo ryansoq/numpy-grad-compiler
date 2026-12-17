@@ -94,3 +94,9 @@ GEMM 用 `fma` 依 k 順序累加；`NGC_GEMM_ACC=double` 改用 double 累加�
 | GPU，matmul 在 CPU | 9.0e-6 | 1.61e-5 |
 | GPU，float 累加（預設） | 1.72e-5 | 1.57e-5 |
 | GPU，double 累加 | 1.60e-5 | 5.9e-6 |
+
+### v0.1 量到的（GPU 沒人用時，2026-12-17 16:53）
+eager 174–189 ms → OpenCL 9.1–9.3 ms（約 20 倍）。一次呼叫：kernel 在 GPU 上 2.4 ms（logits GEMM 1.35 ms）、
+含啟動空檔約 3.5 ms；讀回 11.7 MB logits 3.4 ms（重用陣列）到 6.1 ms（新陣列，作業系統要給新分頁）。
+pinned 記憶體讀回只要 2.2 ms，但再複製到新陣列又變 5.6 ms；直接回傳同一個陣列會讓呼叫者手上的舊結果被覆寫，所以沒做。
+下一步：loss/argmax 在 GPU 上算，不讀回 logits；之後才值得把 GEMM 改成每個 work-item 算多個輸出。
