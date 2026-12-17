@@ -4,12 +4,17 @@
                                     (the reference answer; same numbers as eager)
   compile_graph(graph, backend)     validate -> fuse -> a callable that runs
                                     fused nodes on a backend:
-      "opencl"  one OpenCL kernel per fused node (needs pyopencl + a device)
+      "opencl"  the whole graph on one OpenCL device (device.DeviceGraph):
+                params uploaded once, every node a kernel (matmul too),
+                only inputs go up and outputs come back (needs pyopencl)
       "numpy"   one generated NumPy function per fused node (CPU)
       "eager"   no fusion at all
       "auto"    OpenCL if it works, else NumPy
-  If a backend cannot start, we warn and use NumPy. If a fused node fails at
-  run time, we warn and run that node's body eagerly, op by op.
+  If a backend cannot start, we warn and use NumPy. If the device graph cannot
+  be built or fails, we warn and run node by node (fused nodes as v0 kernels).
+  If a fused node fails at run time, we warn and run its body eagerly.
+
+$NGC_GEMM_ACC=double makes the OpenCL matmul accumulate in double.
 
 The default backend is $NGC_BACKEND, else "auto".
 """
@@ -188,6 +193,15 @@ class Compiled:
         validate(self.ir)
         self.values = graph.values
         self.n_fused = sum(n["op"] == "fused" for n in self.ir["nodes"])
+        self.device = None        # the whole graph on the OpenCL device, if we can
+        if getattr(self.backend, "name", None) == "opencl":
+            try:
+                from .device import DeviceGraph
+                self.device = DeviceGraph(self.backend, self.ir, self.values,
+                                          acc=os.environ.get("NGC_GEMM_ACC", "float"))
+            except Exception as e:
+                warnings.warn(f"could not plan the graph on the device ({e!r}); "
+                              "running node by node")
 
     @property
     def backend_name(self):
@@ -207,6 +221,14 @@ class Compiled:
         return np.asarray(out, dtype=ng.get_default_dtype())
 
     def __call__(self, *inputs):
+        if self.device is not None:
+            try:
+                return self.device(*inputs)
+            except (ValueError, IndexError):
+                raise                      # bad inputs: the same error eager would give
+            except Exception as e:
+                warnings.warn(f"device graph failed ({e!r}); running node by node")
+                self.device = None
         with _default_dtype(self.ir):
             env = _env(self.ir, self.values, inputs)
             for node in self.ir["nodes"]:

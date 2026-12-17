@@ -212,7 +212,10 @@ class TestOpenCLDevice(F32):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             got = c(ids)[0]
-        self.assertLess(np.abs(got - run(g.ir, g.values, [ids])[0]).max(), TOL)
+        # matmul runs on the device too, so the rule is relative (the full
+        # check against float64 is in test_device.TestDeviceGraph)
+        want = run(g.ir, g.values, [ids])[0]
+        self.assertLess(np.abs(got - want).max(), TOL * np.abs(want).max())
 
 
 if __name__ == "__main__":
