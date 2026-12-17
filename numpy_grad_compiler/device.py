@@ -241,10 +241,6 @@ def find_epilogues(ir, shapes):
     return out
 
 
-def acc_is_double(g):
-    return g.acc == "double"
-
-
 class DeviceGraph:
     """A fused IR planned onto one OpenCL device. Call it like Compiled.
 
@@ -284,7 +280,6 @@ class DeviceGraph:
         for n in ir["nodes"]:
             self.shapes[n["id"]] = list(n["shape"])
         self.dev = {}          # IR id -> cl.Buffer holding its value
-        self.host = {}         # IR id -> np.ndarray for folded nodes
         self.steps = []        # what __call__ runs, in order
         self.sources = []      # (kernel name, source) -> one program
         self.n_host = 0        # nodes that run on the host each call
@@ -311,12 +306,12 @@ class DeviceGraph:
             if node["id"] in epi:                              # runs in its consumer
                 continue
             if node["id"] in epi_at:
-                self._plan_gemm(by_id[epi_at[node["id"]]], node, env, const)
+                self._plan_gemm(by_id[epi_at[node["id"]]], node, env)
                 self.n_epilogue += 1
             else:
-                self._plan(node, env, const, matmul)
+                self._plan(node, env, matmul)
 
-        fp64 = "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n" if acc_is_double(self) else ""
+        fp64 = "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n" if self.acc == "double" else ""
         src = fp64 + PREAMBLE + "\n" + "\n".join(s for _, s in self.sources)
         self.program = cl.Program(self.ctx, src).build(BUILD_OPTIONS)
         self.source = src
@@ -368,7 +363,7 @@ class DeviceGraph:
         self._new(node["id"])
 
     # ------------------------------------------------------------ one node
-    def _plan(self, node, env, const, matmul):
+    def _plan(self, node, env, matmul):
         op, i, shape = node["op"], node["in"], self.shapes[node["id"]]
         n = max(1, math.prod(shape))
         g1 = (_round_up(n, 64),)
@@ -388,7 +383,8 @@ class DeviceGraph:
             axes = [a % nd for a in axes]
             self._kernel(lambda nm: transpose_kernel(self.shapes[i[0]], axes, nm),
                          node, g1, (64,), [i[0], node["id"]])
-        elif op == "embedding" and len(self.shapes[i[0]]) == 2:
+        elif (op == "embedding" and len(self.shapes[i[0]]) == 2
+              and i[1] not in self.produced):          # indices from the host, as int32
             d = self.shapes[i[0]][1]
             self.steps.append(["check_index", i[1], self.shapes[i[0]][0]])
             self._kernel(lambda nm: embedding_kernel(n // d, d, nm),
@@ -404,13 +400,13 @@ class DeviceGraph:
                          node, (_round_up(rows, 64),), (64,), list(i) + [node["id"]])
         elif (op == "matmul" and matmul == "gemm" and len(self.shapes[i[0]]) >= 2
               and len(self.shapes[i[1]]) >= 2):
-            self._plan_gemm(node, None, env, const)
+            self._plan_gemm(node, None, env)
         else:
             self.steps.append(["host", node])
             self.n_host += 1
             self._new(node["id"])
 
-    def _plan_gemm(self, mm, consumer, env, const):
+    def _plan_gemm(self, mm, consumer, env):
         a, b = mm["in"]
         out_shape = self.shapes[mm["id"]]
         M, N = out_shape[-2], out_shape[-1]
