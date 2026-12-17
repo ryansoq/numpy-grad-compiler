@@ -51,15 +51,26 @@ NGC_TEST_OPENCL=1 python -m unittest tests.test_runtime   # 另外在 OpenCL 裝
 python benchmarks/nami_forward.py                  # 量時間（NGC_BACKEND=opencl 加上 GPU）
 ```
 
-### 目前的數字（CPU，i7-4770K，同時有另一個訓練在跑，誤差約 ±15%）
+### 目前的數字（2026-12-17，i7-4770K + RX 6600 XT（gfx1032, AMD APP 3652.0），NumPy 2.5.5）
 
 nami-lm 形狀（vocab 5715、d 128、d_ff 256、8 heads、4 層、B 8 × T 64），float32，116 個 IR 節點、8 個融合：
 
 | | 時間 | 和 eager 的最大差 |
 |---|---|---|
-| numpy-grad eager | 178–230 ms | — |
-| IR + 融合（NumPy） | 187–216 ms | 0 |
+| numpy-grad eager | 185–191 ms | — |
+| IR + 融合（NumPy） | 185–186 ms | 0 |
+| IR + 融合（OpenCL） | 189–191 ms | 6.4e-6 |
 
-整步看不出差別：matmul 佔 84%（大多是 5715 的 logits），逐元素 op 全部加起來只有 ~9%。
-單獨的 `(x @ W + b).gelu()`（512×128 @ 128×256）：4.3–4.8 ms → 3.3–4.2 ms。
-OpenCL kernel 只有原始碼測試，還沒在裝置上跑過。
+整步沒有變快：matmul 佔 ~84%（大多是 5715 的 logits），逐元素 op 全部加起來只有 7–9%，
+而 v0 的 OpenCL 每個 fused 節點都要上傳輸入、讀回結果。
+
+單獨的 `(x @ W + b).gelu()`（512×128 @ 128×256，matmul 仍在 CPU）：
+
+| | 時間 | 最大差 |
+|---|---|---|
+| eager | 4.0–4.1 ms | — |
+| 融合（NumPy，分塊） | 3.2–3.3 ms | 0 |
+| 融合（OpenCL） | 1.25–1.27 ms | 4.8e-7 |
+
+OpenCL 測試（venv 裡裝 pyopencl）：`NGC_TEST_OPENCL=1 .venv/Scripts/python -m unittest discover -s tests -t .`
+在裝置上跑每個逐元素 op 和整個 nami-lm 形狀的 forward，警告當錯誤（不能偷偷退回 eager）。

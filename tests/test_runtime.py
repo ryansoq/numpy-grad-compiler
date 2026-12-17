@@ -65,6 +65,9 @@ class TestFusedNumpy(F32):
         self.assertEqual(y.dtype, np.float32)
 
     def test_every_elementwise_op_fused(self):
+        self.check_every_elementwise_op(backend="numpy")
+
+    def check_every_elementwise_op(self, backend):
         """Each elementwise op, as the 2nd link of a chain, matches eager."""
         mask = self.rng.random((5, 7)) > 0.5
         bodies = {
@@ -80,9 +83,13 @@ class TestFusedNumpy(F32):
         for op, body in bodies.items():
             with self.subTest(op=op):
                 x, y = Tensor(self.randn(5, 7)), Tensor(self.randn(7))   # y broadcasts
-                g, c = self.compiled(lambda x, y: body(x * 1.5, y), [x, y])
+                g = trace(lambda x, y: body(x * 1.5, y), [x, y])
+                c = compile_graph(g, backend=backend)
+                self.assertEqual(c.backend_name, backend)
                 self.assertGreaterEqual(c.n_fused, 1)
-                got = c(x.data, y.data)[0]
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")    # no silent fallback to eager
+                    got = c(x.data, y.data)[0]
                 np.testing.assert_allclose(got, g.outputs[0], rtol=TOL, atol=TOL)
 
     def test_chunks_give_the_same_bits(self):
@@ -189,7 +196,23 @@ class TestOpenCLDevice(F32):
         c = compile_graph(g, backend="opencl")
         self.assertEqual(c.backend_name, "opencl")
         x = self.randn(16, 64)
-        np.testing.assert_allclose(c(x)[0], run(g.ir, g.values, [x])[0], rtol=TOL, atol=TOL)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")      # a silent fallback to eager would hide a bad kernel
+            np.testing.assert_allclose(c(x)[0], run(g.ir, g.values, [x])[0], rtol=TOL, atol=TOL)
+
+    def test_every_elementwise_op_on_device(self):
+        TestFusedNumpy.check_every_elementwise_op(self, backend="opencl")
+
+    def test_nami_shaped_forward_on_device(self):
+        from numpy_grad_compiler.models import nami_shaped
+        model, ids = nami_shaped()
+        g = trace(model, [ids], params=model)
+        c = compile_graph(g, backend="opencl")
+        self.assertEqual((c.backend_name, c.n_fused), ("opencl", 8))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            got = c(ids)[0]
+        self.assertLess(np.abs(got - run(g.ir, g.values, [ids])[0]).max(), TOL)
 
 
 if __name__ == "__main__":
