@@ -1,0 +1,197 @@
+"""Run an IR.
+
+  run(ir, values, inputs)           eager: every node through numpy-grad's own op
+                                    (the reference answer; same numbers as eager)
+  compile_graph(graph, backend)     validate -> fuse -> a callable that runs
+                                    fused nodes on a backend:
+      "opencl"  one OpenCL kernel per fused node (needs pyopencl + a device)
+      "numpy"   one generated NumPy function per fused node (CPU)
+      "eager"   no fusion at all
+      "auto"    OpenCL if it works, else NumPy
+  If a backend cannot start, we warn and use NumPy. If a fused node fails at
+  run time, we warn and run that node's body eagerly, op by op.
+
+The default backend is $NGC_BACKEND, else "auto".
+"""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import os
+import warnings
+
+import numpy as np
+
+from ._ng import ng
+from .fuse import fuse
+from .trace import ARRAY_ARGS, OPS, TENSOR_ARGS
+from .validate import validate
+
+Tensor = ng.Tensor
+
+
+# ------------------------------------------------------------------ eager
+@contextlib.contextmanager
+def _default_dtype(ir):
+    """numpy-grad casts every Tensor to its default dtype, so run in the dtype
+    the graph was traced in (the first float param/input)."""
+    floats = [d["dtype"] for k in ("params", "inputs") for d in ir[k]
+              if d["dtype"].startswith("float")]
+    prev = ng.set_default_dtype(np.dtype(floats[0]) if floats else ng.get_default_dtype())
+    try:
+        yield
+    finally:
+        ng.set_default_dtype(prev)
+
+
+_EDGE_PARAMS = {}     # op -> names of its tensor/array parameters, in order
+
+
+def _edge_params(op):
+    if op not in _EDGE_PARAMS:
+        sig = inspect.signature(getattr(ng.ops, OPS[op]))
+        _EDGE_PARAMS[op] = [p for p in sig.parameters if p in TENSOR_ARGS | ARRAY_ARGS]
+    return _EDGE_PARAMS[op]
+
+
+def eager_node(node, env):
+    """Run one (non-fused) node with numpy-grad's op. Returns an np.ndarray."""
+    fn = getattr(ng.ops, OPS[node["op"]])
+    kwargs = dict(node.get("attr", {}))
+    for pname, i in zip(_edge_params(node["op"]), node["in"]):
+        v = env[i]
+        kwargs[pname] = Tensor(v) if pname in TENSOR_ARGS else v
+    return fn(**kwargs).data
+
+
+def _env(ir, values, inputs):
+    if len(inputs) != len(ir["inputs"]):
+        raise ValueError(f"graph takes {len(ir['inputs'])} inputs, got {len(inputs)}")
+    env = dict(values)
+    for d, x in zip(ir["inputs"], inputs):
+        x = x.data if isinstance(x, Tensor) else np.asarray(x)
+        if list(x.shape) != d["shape"]:
+            raise ValueError(f"input {d['id']}: shape {list(x.shape)}, graph wants {d['shape']}")
+        env[d["id"]] = x
+    return env
+
+
+def run(ir, values, inputs):
+    """Eager reference: run every node with numpy-grad, return the outputs."""
+    with _default_dtype(ir):
+        env = _env(ir, values, inputs)
+        for node in ir["nodes"]:
+            env[node["id"]] = eager_node(node, env)
+        return [env[o] for o in ir["outputs"]]
+
+
+# ------------------------------------------------------------------ numpy backend
+def _gelu(x):            # same formula as numpy_grad.ops.gelu
+    c = float(np.sqrt(2.0 / np.pi))
+    return 0.5 * x * (1 + np.tanh(c * (x + 0.044715 * x ** 3)))
+
+
+def _silu(x):            # same formula as numpy_grad.ops.silu
+    return x * (1.0 / (1.0 + np.exp(-np.clip(x, -20, 20))))
+
+
+NUMPY_EXPR = {
+    "add": "{0} + {1}", "sub": "{0} - {1}", "mul": "{0} * {1}", "div": "{0} / {1}",
+    "neg": "-{0}", "pow_scalar": "{0} ** {p!r}",
+    "exp": "np.exp({0})", "log": "np.log({0})", "sqrt": "np.sqrt({0})",
+    "relu": "np.where({0} > 0, {0}, 0.0)", "gelu": "gelu({0})", "silu": "silu({0})",
+    "masked_fill": "np.where({1}, {value!r}, {0})",
+}
+
+
+def numpy_source(node):
+    """Python source for one fused node: one line per op, values stay local."""
+    args = [f"x{k}" for k in range(len(node["in"]))]
+    local = dict(zip(node["in"], args))
+    lines = [f"def fused_{len(node['attr']['body'])}({', '.join(args)}):"]
+    for j, m in enumerate(node["attr"]["body"]):
+        expr = NUMPY_EXPR[m["op"]].format(*[local[i] for i in m["in"]], **m.get("attr", {}))
+        lines.append(f"    v{j} = {expr}   # {m['id']} = {m['op']}({', '.join(m['in'])})")
+        local[m["id"]] = f"v{j}"
+    lines.append(f"    return {local[node['id']]}")
+    return "\n".join(lines) + "\n"
+
+
+class NumpyBackend:
+    """Each fused node becomes a small generated Python function (see
+    numpy_source()). Mostly a readable twin of the OpenCL kernel."""
+
+    name = "numpy"
+
+    def __init__(self):
+        self.funcs = {}
+
+    def run_fused(self, node, arrays):
+        src = numpy_source(node)
+        if src not in self.funcs:
+            scope = {"np": np, "gelu": _gelu, "silu": _silu}
+            exec(compile(src, f"<fused {node['id']}>", "exec"), scope)
+            self.funcs[src] = next(v for k, v in scope.items() if k.startswith("fused_"))
+        return self.funcs[src](*arrays)
+
+
+def make_backend(name):
+    """A backend object, or None for "eager". Falls back to NumPy with a warning."""
+    if name == "eager":
+        return None
+    if name == "numpy":
+        return NumpyBackend()
+    if name in ("opencl", "auto"):
+        try:
+            from .opencl import OpenCLBackend
+            return OpenCLBackend()
+        except Exception as e:
+            if name == "opencl":
+                warnings.warn(f"OpenCL backend unavailable ({e!r}); using NumPy")
+            return NumpyBackend()
+    raise ValueError(f"unknown backend {name!r}")
+
+
+class Compiled:
+    """A validated, fused graph you can call like the original function."""
+
+    def __init__(self, graph, backend=None):
+        validate(graph.ir)
+        name = backend or os.environ.get("NGC_BACKEND", "auto")
+        self.backend = make_backend(name)
+        self.ir = graph.ir if self.backend is None else fuse(graph.ir)
+        validate(self.ir)
+        self.values = graph.values
+        self.n_fused = sum(n["op"] == "fused" for n in self.ir["nodes"])
+
+    @property
+    def backend_name(self):
+        return "eager" if self.backend is None else self.backend.name
+
+    def _fused(self, node, env):
+        arrays = [env[i] for i in node["in"]]
+        try:
+            out = self.backend.run_fused(node, arrays)
+        except Exception as e:
+            warnings.warn(f"fused node {node['id']} failed on {self.backend_name} "
+                          f"({e!r}); running it eagerly")
+            local = dict(zip(node["in"], arrays))
+            for m in node["attr"]["body"]:
+                local[m["id"]] = eager_node(m, local)
+            return local[node["id"]]
+        return np.asarray(out, dtype=ng.get_default_dtype())
+
+    def __call__(self, *inputs):
+        with _default_dtype(self.ir):
+            env = _env(self.ir, self.values, inputs)
+            for node in self.ir["nodes"]:
+                if node["op"] == "fused":
+                    env[node["id"]] = self._fused(node, env)
+                else:
+                    env[node["id"]] = eager_node(node, env)
+            return [env[o] for o in self.ir["outputs"]]
+
+
+def compile_graph(graph, backend=None) -> Compiled:
+    return Compiled(graph, backend)
