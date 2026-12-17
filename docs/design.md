@@ -62,3 +62,35 @@ g.save("step.ir.json")                                        # 純資料，人�
 - `fused` 節點：`{"op": "fused", "in": [外部輸入], "attr": {"body": [原本的節點...]}}`，沿用最後一個節點的 id。
 - 融合規則：逐元素、中間值只被下一個用、形狀相同；可以不相鄰（SwiGLU 的 silu → matmul → mul）。
 - nami-lm 形狀的 forward 裡 matmul 佔 ~84%，逐元素只有 ~9%：要讓整步變快，下一步是把資料留在裝置上（或融合 matmul 的 epilogue），不是更多逐元素融合。
+
+## v0.1：整個 forward 留在 GPU（2026-12-17）
+- `compile_graph(g, backend="opencl")` 現在用 `device.DeviceGraph`：建一次計畫，參數和常數只上傳一次、一直留在 GPU；
+  只靠參數/常數的節點（`W.T`、`embedding(pos_emb, arange(T))`）在建立時用 host 算好，當參數上傳（folding）。
+  每次呼叫：上傳輸入 → 依序 enqueue 每個 kernel → 讀回輸出。中間值都不離開 GPU。
+- 每種節點都有 kernel：fused/單一逐元素（v0 的 kernel）、reshape（同一個 buffer）、transpose（索引算式寫死）、
+  embedding、softmax/layer_norm（最後一軸，一個 work-item 一列）、matmul（16×16 tiled GEMM，batch 照 NumPy 廣播）。
+  不認得的 op 在 host 跑（讀回、用 numpy-grad 的 op、再上傳），數量記在 `n_host`；nami-lm 形狀是 0。
+- **matmul epilogue**：matmul 的結果如果只被一個形狀相同的逐元素鏈用（`+ 殘差`、`* scale → masked_fill`、
+  `silu(x) * gate`、`gelu`），那條鏈在 GEMM 寫回之前就在暫存器裡算完。nami-lm 形狀有 17 個（每層 4 個 + head 1 個）。
+  這是 backend 自己的計畫，IR 不變。
+- 參數只在建立時讀一次：改了參數值（訓練）要重新 `compile_graph`。
+
+### 誤差標準（2026-12-17 定，取代 GPU 路徑的「和 eager 差 < 1e-5」）
+matmul 不在 OpenBLAS 算，加總順序就不同。eager 本身是 float32：nami-lm 形狀的輸出（最大約 7）和 float64 版差 **1.65e-5**，
+所以任何不同加總順序的 float32 實作和 eager 的差都會落在這個量級。試過照 OpenBLAS 的順序對齊位元：它的順序會隨列的位置和
+矩陣大小改變，不可行。所以 GPU 路徑的標準是：
+1. 和 float64 真值的差 ≤ eager 和 float64 的差（至少和 eager 一樣準）；
+2. 和 eager 的相對差 < 1e-5 × max|輸出|。
+
+matmul 留在 CPU 時（`DeviceGraph(matmul="host")`），維持和 eager 絕對差 < 1e-5。
+
+為了讓其他 op 盡量和 NumPy 同一個捨入：`FP_CONTRACT OFF`（不自動合成 fma）、`-cl-fp32-correctly-rounded-divide-sqrt`、
+`x ** 3` 用 `pown`（NumPy 是一次 powf）、layer_norm/softmax 的列加總照 NumPy 的 pairwise 順序（8 個累加器，>128 對半切）。
+GEMM 用 `fma` 依 k 順序累加；`NGC_GEMM_ACC=double` 改用 double 累加（每個輸出只捨入一次，和 float64 差 5.9e-6，但比較慢）。
+
+| nami-lm 形狀 | 和 eager 的最大差 | 和 float64 的最大差 |
+|---|---|---|
+| eager float32 | 0 | 1.65e-5 |
+| GPU，matmul 在 CPU | 9.0e-6 | 1.61e-5 |
+| GPU，float 累加（預設） | 1.72e-5 | 1.57e-5 |
+| GPU，double 累加 | 1.60e-5 | 5.9e-6 |

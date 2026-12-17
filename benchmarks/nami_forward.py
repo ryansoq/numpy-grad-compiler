@@ -1,9 +1,13 @@
 """Time one nami-lm-shaped forward: eager vs fused.
 
     python benchmarks/nami_forward.py            # CPU: eager / IR replay / fused NumPy
-    NGC_BACKEND=opencl python benchmarks/nami_forward.py   # also the OpenCL kernels
+    NGC_BACKEND=opencl python benchmarks/nami_forward.py   # also the whole graph on OpenCL
+    NGC_BACKEND=opencl python benchmarks/nami_forward.py --steps --kernels 12
+        # v0.1 step by step (v0 kernels -> data on device -> GEMM -> epilogue)
+        # and where the device time goes
 
-Prints median ms over --reps runs and the max |fused - eager| difference.
+Prints median ms over --reps runs, the max |x - eager| difference, and the
+max |x - float64| error (eager float32 itself is ~1.6e-5 off; see design.md).
 """
 
 from __future__ import annotations
@@ -68,6 +72,8 @@ def chain_micro(reps, rows=8 * 64, d_in=128, d_out=256):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--steps", action="store_true", help="OpenCL v0.1 step by step")
+    ap.add_argument("--kernels", type=int, default=0, help="show the N slowest kernels")
     args = ap.parse_args()
     backends = ["eager", "numpy"]
     if os.environ.get("NGC_BACKEND") in ("opencl", "auto"):
@@ -78,17 +84,55 @@ def main():
     try:
         g = trace(model, [ids], params=model)
         t_direct = median_ms(lambda: model(ids), args.reps)
+        ng.set_default_dtype(np.float64)
+        y64 = model(ids).data                     # the "true" answer
     finally:
         ng.set_default_dtype(prev)
     (ref,) = run(g.ir, g.values, [ids])
+
+    def line(label, ms, y):
+        print(f"  {label:<34} {ms:8.2f} ms   max|diff| {np.abs(y - ref).max():.2e}"
+              f"   vs f64 {np.abs(y - y64).max():.2e}")
+
     print(f"nami-lm shape {NAMI_SHAPE}, float32, {len(g.ir['nodes'])} IR nodes")
-    print(f"  numpy-grad eager (model(ids))   {t_direct:8.2f} ms")
+    line("numpy-grad eager (model(ids))", t_direct, ref)
+    compiled = {}
     for name in backends:
-        c = compile_graph(g, backend=name)
+        c = compiled[name] = compile_graph(g, backend=name)
         ms = median_ms(lambda: c(ids), args.reps)
-        diff = float(np.abs(c(ids)[0] - ref).max())
-        print(f"  IR on {c.backend_name:<7} ({c.n_fused:2d} fused)   {ms:8.2f} ms   "
-              f"max|diff| {diff:.2e}")
+        line(f"IR on {c.backend_name} ({c.n_fused} fused)", ms, c(ids)[0])
+
+    c = compiled.get("opencl") or compiled.get("auto")
+    if c is not None and getattr(c, "device", None) is not None and args.steps:
+        from numpy_grad_compiler.device import DeviceGraph
+        print("  OpenCL, v0.1 step by step:")
+        dev = c.device
+        c.device = None                           # v0: one kernel per fused node, copies each time
+        line("v0: fused nodes only", median_ms(lambda: c(ids), args.reps), c(ids)[0])
+        c.device = dev
+        for label, kw in [("1: data on device, matmul on CPU", dict(matmul="host")),
+                          ("2: + matmul as OpenCL GEMM", dict(epilogue=False)),
+                          ("2b: + epilogue fused into GEMM", dict()),
+                          ("2b with double accumulator", dict(acc="double"))]:
+            d = DeviceGraph(c.backend, c.ir, c.values, **kw)
+            line(label, median_ms(lambda: d(ids), args.reps), d(ids)[0])
+    if c is not None and getattr(c, "device", None) is not None and args.kernels:
+        import pyopencl as cl
+        from numpy_grad_compiler.device import DeviceGraph
+        be = c.backend
+        be.queue = cl.CommandQueue(be.ctx, properties=cl.command_queue_properties.PROFILING_ENABLE)
+        d = DeviceGraph(be, c.ir, c.values)
+        d(ids)
+        runs = [d.profile(ids) for _ in range(5)]
+        per = {}
+        for r in runs:
+            for name, ms in r:
+                per.setdefault(name, []).append(ms)
+        rows = sorted(((float(np.median(v)), k) for k, v in per.items()), reverse=True)
+        total = sum(ms for ms, _ in rows)
+        print(f"  device time per call {total:.2f} ms over {len(rows)} kernels; slowest:")
+        for ms, k in rows[:args.kernels]:
+            print(f"    {k:<28} {ms:6.3f} ms")
 
     profile(g, ids, max(1, args.reps // 4))
 

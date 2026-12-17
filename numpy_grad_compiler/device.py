@@ -263,6 +263,14 @@ class DeviceGraph:
         with self._dtype():
             return self._run(inputs)
 
+    def profile(self, *inputs):
+        """[(kernel name, ms on the device)] for one call. Needs a queue made
+        with cl.command_queue_properties.PROFILING_ENABLE."""
+        events = []
+        with self._dtype():
+            self._run(inputs, events)
+        return [(name, (e.profile.end - e.profile.start) * 1e-6) for name, e in events]
+
     def _build(self, backend, ir, values, matmul, epilogue):
         from .runtime import eager_node
         self.cl = cl = backend.cl
@@ -318,7 +326,6 @@ class DeviceGraph:
                 k = getattr(self.program, name)
                 k.set_args(*[self.buf(a) for a in args])
                 step[1] = k
-        self._outputs = [np.empty(self.shapes[o], np.float32) for o in ir["outputs"]]
 
     # ------------------------------------------------------------ buffers
     def _upload(self, arr):
@@ -433,7 +440,7 @@ class DeviceGraph:
         self.cl.enqueue_copy(self.queue, arr, self.dev[i])
         return arr
 
-    def _run(self, inputs):
+    def _run(self, inputs, events=None):
         cl, q = self.cl, self.queue
         for d, x in zip(self.ir["inputs"], inputs):
             x = np.asarray(getattr(x, "data", x))
@@ -447,7 +454,9 @@ class DeviceGraph:
         for step in self.steps:
             kind = step[0]
             if kind == "kernel":
-                cl.enqueue_nd_range_kernel(q, step[1], step[2], step[3])
+                e = cl.enqueue_nd_range_kernel(q, step[1], step[2], step[3])
+                if events is not None:
+                    events.append((step[1].function_name, e))
             elif kind == "check_index":
                 idx = self._host(step[1])
                 if idx.size and (idx.min() < 0 or idx.max() >= step[2]):
@@ -458,6 +467,8 @@ class DeviceGraph:
                 local = {i: self._host(i) for i in node["in"]}
                 out = np.ascontiguousarray(self._eager_node(node, local), np.float32)
                 cl.enqueue_copy(q, self.dev[node["id"]], out)
-        for arr, o in zip(self._outputs, self.ir["outputs"]):
-            cl.enqueue_copy(q, arr, self.buf(o))
-        return [arr.copy() for arr in self._outputs]
+        outs = []
+        for o in self.ir["outputs"]:
+            outs.append(np.empty(self.shapes[o], np.float32))
+            cl.enqueue_copy(q, outs[-1], self.buf(o))     # blocking: waits for the kernels
+        return outs
