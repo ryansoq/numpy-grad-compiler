@@ -20,17 +20,26 @@ import os
 
 import numpy as np
 
-# Helpers put at the top of every kernel. Same formulas as numpy_grad/ops.py.
+# Helpers put at the top of every kernel. Same formulas, in the same order, as
+# numpy_grad/ops.py. Rounding follows NumPy as closely as we can, because tiny
+# per-op differences grow through a deep forward:
+#   FP_CONTRACT OFF   a * b + c is two roundings like NumPy, never a fused fma
+#   BUILD_OPTIONS     correctly rounded / and sqrt (OpenCL allows 2.5-3 ulp)
+#   pown(x, 3)        NumPy's x ** 3 is one powf, not x * x * x
 PREAMBLE = """\
+#pragma OPENCL FP_CONTRACT OFF
 inline float gelu_f(float x) {
     const float c = 0.7978845608028654f;   /* sqrt(2/pi) */
-    return 0.5f * x * (1.0f + tanh(c * (x + 0.044715f * x * x * x)));
+    return 0.5f * x * (1.0f + tanh(c * (x + 0.044715f * pown(x, 3))));
 }
 inline float silu_f(float x) {
     const float xc = clamp(x, -20.0f, 20.0f);   /* avoid overflow in exp(-x) */
     return x * (1.0f / (1.0f + exp(-xc)));
 }
 """
+
+
+BUILD_OPTIONS = ["-cl-fp32-correctly-rounded-divide-sqrt"]
 
 
 def float_literal(v) -> str:
@@ -75,8 +84,9 @@ def op_expr(op, args, attr) -> str:
     raise ValueError(f"no OpenCL expression for {op!r}")
 
 
-def index_expr(in_shape, out_shape) -> str:
-    """Where output element `gid` reads from an input that broadcasts to out_shape.
+def index_expr(in_shape, out_shape, var="gid") -> str:
+    """Where output element `var` (default gid) reads from an input that
+    broadcasts to out_shape.
 
     out index along dim d  = (gid / out_stride[d]) % out_shape[d]
     input flat index       = sum over dims d that are not broadcast (size > 1)
@@ -86,7 +96,7 @@ def index_expr(in_shape, out_shape) -> str:
     """
     in_shape, out_shape = tuple(in_shape), tuple(out_shape)
     if in_shape == out_shape:
-        return "gid"
+        return var
     nd = len(out_shape)
     padded = (1,) * (nd - len(in_shape)) + in_shape
     out_strides = [math.prod(out_shape[d + 1:]) for d in range(nd)]
@@ -95,7 +105,7 @@ def index_expr(in_shape, out_shape) -> str:
     for d in range(nd):
         if padded[d] == 1 or out_shape[d] == 1:
             continue                                   # broadcast: stride 0
-        t = "gid" if out_strides[d] == 1 else f"(gid / {out_strides[d]})"
+        t = var if out_strides[d] == 1 else f"({var} / {out_strides[d]})"
         if d > 0:                                      # dim 0 never wraps around
             t = f"{t} % {out_shape[d]}"
         if in_strides[d] != 1:
@@ -108,14 +118,18 @@ def _cname(i):
     return "".join(ch if ch.isalnum() else "_" for ch in i)
 
 
-def opencl_source(node, in_shapes, in_dtypes):
-    """(kernel source, kernel name) for a fused node with these input shapes."""
-    name = "fused_" + _cname(node["id"])
-    out_shape = tuple(node["shape"])
-    n = math.prod(out_shape)
+def chain_code(node, in_shapes, in_dtypes, out_shape, given=None):
+    """(kernel params, body lines, result variable) for a fused node's chain.
+
+    Each input is loaded at the index output element `gid` maps to; inputs
+    named in `given` (IR id -> C expression) are already in a register,
+    e.g. a matmul's accumulator when the chain is that matmul's epilogue."""
+    given = given or {}
     params, lines = [], []
-    local = {}                    # IR id -> C variable holding its value
+    local = dict(given)           # IR id -> C variable holding its value
     for k, (i, shape, dt) in enumerate(zip(node["in"], in_shapes, in_dtypes)):
+        if i in given:
+            continue
         ctype = "uchar" if dt == "bool" else "float"
         params.append(f"__global const {ctype}* in{k}")
         lines.append(f"    const {ctype} x{k} = in{k}[{index_expr(shape, out_shape)}];"
@@ -125,16 +139,28 @@ def opencl_source(node, in_shapes, in_dtypes):
         expr = op_expr(m["op"], [local[i] for i in m["in"]], m.get("attr", {}))
         lines.append(f"    const float v{j} = {expr};   /* {m['id']} = {m['op']}({', '.join(m['in'])}) */")
         local[m["id"]] = f"v{j}"
+    return params, lines, local[node["id"]]
+
+
+def fused_kernel(node, in_shapes, in_dtypes, name):
+    """OpenCL C for one fused node, without PREAMBLE (see opencl_source)."""
+    out_shape = tuple(node["shape"])
+    n = math.prod(out_shape)
+    params, lines, result = chain_code(node, in_shapes, in_dtypes, out_shape)
     params.append("__global float* out")
-    src = (PREAMBLE + "\n"
-           f"__kernel void {name}({', '.join(params)})\n"
-           "{\n"
-           "    const int gid = get_global_id(0);\n"
-           f"    if (gid >= {n}) return;\n"
-           + "\n".join(lines) + "\n"
-           f"    out[gid] = {local[node['id']]};\n"
-           "}\n")
-    return src, name
+    return (f"__kernel void {name}({', '.join(params)})\n"
+            "{\n"
+            "    const int gid = get_global_id(0);\n"
+            f"    if (gid >= {n}) return;\n"
+            + "\n".join(lines) + "\n"
+            f"    out[gid] = {result};\n"
+            "}\n")
+
+
+def opencl_source(node, in_shapes, in_dtypes):
+    """(kernel source, kernel name) for a fused node with these input shapes."""
+    name = "fused_" + _cname(node["id"])
+    return PREAMBLE + "\n" + fused_kernel(node, in_shapes, in_dtypes, name), name
 
 
 # ------------------------------------------------------------------ device
@@ -173,7 +199,7 @@ class OpenCLBackend:
 
     def kernel(self, src, name):
         if src not in self.kernels:
-            self.kernels[src] = getattr(self.cl.Program(self.ctx, src).build(), name)
+            self.kernels[src] = getattr(self.cl.Program(self.ctx, src).build(BUILD_OPTIONS), name)
         return self.kernels[src]
 
     def run_fused(self, node, arrays):
