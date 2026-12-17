@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "numpy-grad-compiler"
+version = "0.0.1"
+description = "Optional compiler for numpy-grad: trace -> JSON IR -> fuse elementwise ops -> OpenCL (falls back to eager)."
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+# numpy-grad is not pip-installable; point NUMPY_GRAD_PATH at a checkout
+# (see numpy_grad_compiler/_ng.py). pyopencl is optional.
+
+[project.optional-dependencies]
+opencl = ["pyopencl"]
+
+[tool.setuptools]
+packages = ["numpy_grad_compiler"]
