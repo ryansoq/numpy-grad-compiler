@@ -120,20 +120,44 @@ def numpy_source(node):
 
 class NumpyBackend:
     """Each fused node becomes a small generated Python function (see
-    numpy_source()). Mostly a readable twin of the OpenCL kernel."""
+    numpy_source()), a readable twin of the OpenCL kernel.
+
+    On a CPU the win of fusion is cache: eager gelu makes ~6 temporaries the
+    size of the whole array, which fall out of cache between ops. So we run
+    the function on a few rows at a time (about `chunk_elems` elements):
+    the temporaries stay small and hot. Each op is elementwise, so the
+    answer is bit-for-bit the same."""
 
     name = "numpy"
 
-    def __init__(self):
+    def __init__(self, chunk_elems=16 * 1024):
+        self.chunk_elems = chunk_elems
         self.funcs = {}
 
-    def run_fused(self, node, arrays):
+    def function(self, node):
         src = numpy_source(node)
         if src not in self.funcs:
             scope = {"np": np, "gelu": _gelu, "silu": _silu}
             exec(compile(src, f"<fused {node['id']}>", "exec"), scope)
             self.funcs[src] = next(v for k, v in scope.items() if k.startswith("fused_"))
-        return self.funcs[src](*arrays)
+        return self.funcs[src]
+
+    def run_fused(self, node, arrays):
+        fn = self.function(node)
+        shape = tuple(node["shape"])
+        rows = shape[0] if shape else 1
+        per_row = max(1, int(np.prod(shape[1:])))
+        step = max(1, self.chunk_elems // per_row)
+        if not shape or step >= rows:
+            return fn(*arrays)
+        out = np.empty(shape, dtype=ng.get_default_dtype())
+        # an input that has the output's first axis is sliced with it;
+        # anything else (a bias, a scalar, a mask) broadcasts and is passed whole
+        sliced = [a.ndim == len(shape) and a.shape[0] == rows for a in arrays]
+        for r in range(0, rows, step):
+            part = [a[r:r + step] if s else a for a, s in zip(arrays, sliced)]
+            out[r:r + step] = fn(*part)
+        return out
 
 
 def make_backend(name):

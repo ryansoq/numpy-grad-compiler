@@ -56,3 +56,9 @@ g.save("step.ir.json")                                        # 純資料，人�
 - trace() 先放 compiler repo 試，穩定再搬進 numpy-grad。
 - 分階段：v0 推論（只 forward）→ v1 訓練（IR 上自動推 backward 圖，加 AdamW 更新融合）。
 - 三個專案完全分開、互不影響（Ryan 12/17）：compiler 只「讀」numpy-grad，trace() 在 compiler 裡包住 numpy-grad 的 ops 來記錄，numpy-grad 一行都不用改。
+
+## v0 實作筆記（2026-12-17）
+- IR 多了 `consts`（forward 自己做的常數：`x * 0.5`、causal mask、`np.arange(T)`），≤64 個元素的值寫進 JSON。
+- `fused` 節點：`{"op": "fused", "in": [外部輸入], "attr": {"body": [原本的節點...]}}`，沿用最後一個節點的 id。
+- 融合規則：逐元素、中間值只被下一個用、形狀相同；可以不相鄰（SwiGLU 的 silu → matmul → mul）。
+- nami-lm 形狀的 forward 裡 matmul 佔 ~84%，逐元素只有 ~9%：要讓整步變快，下一步是把資料留在裝置上（或融合 matmul 的 epilogue），不是更多逐元素融合。

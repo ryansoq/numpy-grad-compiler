@@ -85,6 +85,19 @@ class TestFusedNumpy(F32):
                 got = c(x.data, y.data)[0]
                 np.testing.assert_allclose(got, g.outputs[0], rtol=TOL, atol=TOL)
 
+    def test_chunks_give_the_same_bits(self):
+        """The NumPy backend works on a few rows at a time (to stay in cache);
+        every op is elementwise, so the answer must not change at all."""
+        from numpy_grad_compiler.runtime import NumpyBackend
+        b = Tensor(self.randn(1, 6))
+        g, c = self.compiled(lambda x, m: (x + b).gelu() * m, [Tensor(self.randn(9, 5, 6)),
+                                                              Tensor(self.randn(5, 1))])
+        x, m = self.randn(9, 5, 6), self.randn(5, 1)
+        whole = c(x, m)[0]
+        c.backend = NumpyBackend(chunk_elems=60)      # 2 rows of 30 per chunk -> 5 chunks
+        np.testing.assert_array_equal(c(x, m)[0], whole)
+        np.testing.assert_allclose(whole, run(g.ir, g.values, [x, m])[0], rtol=TOL, atol=TOL)
+
     def test_eager_backend_does_not_fuse(self):
         g, c = self.compiled(lambda x: (x + x).exp(), [Tensor(self.randn(3))],
                              backend="eager")
