@@ -64,7 +64,9 @@ def _edge_params(op):
 def eager_node(node, env):
     """Run one (non-fused) node with numpy-grad's op. Returns an np.ndarray."""
     fn = getattr(ng.ops, OPS[node["op"]])
-    kwargs = dict(node.get("attr", {}))
+    # JSON has no tuples: axis=(1, 2) comes back as [1, 2], which numpy refuses
+    kwargs = {k: tuple(v) if isinstance(v, list) else v
+              for k, v in node.get("attr", {}).items()}
     for pname, i in zip(_edge_params(node["op"]), node["in"]):
         v = env[i]
         kwargs[pname] = Tensor(v) if pname in TENSOR_ARGS else v
