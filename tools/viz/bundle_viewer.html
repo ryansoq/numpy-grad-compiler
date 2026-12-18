@@ -1,0 +1,842 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ng-bundle viewer</title>
+<!--
+  A viewer for numpy-grad bundles (docs/bundle-format.md). One file, inline JS,
+  no network: open it and drop a bundle folder or its JSON files on it, or let
+  `python -m numpy_grad_compiler.viz <bundle> -o out.html` embed them.
+
+  Reads: graph.json (required), manifest.json, compiled/<backend>/plan.json
+  (fusion map), timings.json (per-step ms; appendix A of the spec).
+-->
+<style>
+:root {
+  --surface: #ffffff; --panel: #f7f7f8; --line: #d9d9de; --text: #191919; --text2: #666666;
+  --edge: #9a9aa3; --edge-w: #c9c9cf; --sel: #191919; --match: #f2a600;
+  --param-bg: #fff4d6; --param-bd: #c98a00; --const-bg: #f0f0f2; --const-bd: #8a8a94;
+  --input-bg: #dcf5ee; --input-bd: #00896e; --out-bd: #ec4647; --group-bg: #eef4fd; --group-bd: #257de0;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; font: 13px/1.4 system-ui, "Segoe UI", sans-serif; color: var(--text); background: var(--surface); }
+header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 14px; margin: 0 8px 0 0; }
+header .sep { width: 1px; height: 22px; background: var(--line); }
+button, select, input[type=search] { font: inherit; padding: 3px 8px; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+button:hover { background: #eef0f3; cursor: pointer; }
+input[type=search] { width: 220px; }
+label.chk { display: inline-flex; gap: 4px; align-items: center; }
+main { display: flex; height: calc(100% - 44px); }
+#canvas { position: relative; flex: 1; overflow: hidden; }
+#svg { width: 100%; height: 100%; display: block; cursor: grab; user-select: none; }
+#svg.panning { cursor: grabbing; }
+#drop { position: absolute; inset: 20px; border: 2px dashed var(--line); border-radius: 10px; display: flex; align-items: center; justify-content: center; text-align: center; color: var(--text2); font-size: 15px; pointer-events: none; }
+#drop.hidden { display: none; }
+#canvas.dragover #drop { display: flex; border-color: var(--group-bd); background: rgba(37,125,224,.06); }
+aside { width: 380px; border-left: 1px solid var(--line); overflow-y: auto; background: var(--panel); padding: 8px 12px; }
+aside h2 { font-size: 13px; margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .04em; color: var(--text2); }
+aside h2:first-child { margin-top: 4px; }
+table.kv { border-collapse: collapse; width: 100%; }
+table.kv td { padding: 1px 4px; vertical-align: top; }
+table.kv td:first-child { color: var(--text2); white-space: nowrap; width: 1%; }
+code, .mono { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; }
+pre { margin: 2px 0; white-space: pre-wrap; word-break: break-all; font-family: Consolas, monospace; font-size: 12px; background: #fff; border: 1px solid var(--line); padding: 4px 6px; border-radius: 4px; max-height: 180px; overflow: auto; }
+a.id { color: #1b64be; cursor: pointer; text-decoration: none; font-family: Consolas, monospace; font-size: 12px; }
+a.id:hover { text-decoration: underline; }
+.muted { color: var(--text2); }
+.warn { color: #a33; }
+ul.list { list-style: none; margin: 0; padding: 0; }
+ul.list li { padding: 2px 0; border-bottom: 1px solid #ececef; }
+.step { padding: 4px 4px; border-bottom: 1px solid #e6e6ea; cursor: pointer; }
+.step:hover, .step.on { background: #fff; }
+.step .head { display: flex; gap: 6px; align-items: center; }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.bar { height: 6px; background: #e3e8f0; border-radius: 3px; margin-top: 3px; }
+.bar > div { height: 6px; background: #257de0; border-radius: 3px; }
+.badge { font-size: 11px; padding: 0 5px; border-radius: 8px; background: #e6e6ea; color: #444; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 4px; }
+.ramp { display: flex; height: 10px; width: 160px; border-radius: 3px; overflow: hidden; }
+.ramp div { flex: 1; }
+/* graph */
+.edge { fill: none; stroke: var(--edge); stroke-width: 1.2; }
+.edge.w { stroke: var(--edge-w); }
+.edge.hl { stroke: var(--sel); stroke-width: 2.2; }
+.node rect.box { stroke-width: 1.2; }
+.node { cursor: pointer; }
+.node text { font-size: 12px; fill: var(--text); pointer-events: none; }
+.node text.sub { font-size: 10.5px; fill: var(--text2); font-family: Consolas, monospace; }
+.node text.op { font-weight: 600; }
+.node text.dark { fill: #fff; }
+.k-op rect.box { fill: #fff; stroke: #55555e; }
+.k-param rect.box { fill: var(--param-bg); stroke: var(--param-bd); rx: 12; }
+.k-const rect.box { fill: var(--const-bg); stroke: var(--const-bd); stroke-dasharray: 4 3; }
+.k-input rect.box { fill: var(--input-bg); stroke: var(--input-bd); stroke-width: 2; }
+.k-group rect.box { fill: var(--group-bg); stroke: var(--group-bd); stroke-width: 1.6; }
+.node.out rect.box { stroke: var(--out-bd); stroke-width: 2.4; }
+.node.sel rect.box { stroke: var(--sel); stroke-width: 3; }
+.node rect.ring { fill: none; stroke: var(--match); stroke-width: 4; display: none; }
+.node.match rect.ring { display: inline; }
+.node.dim { opacity: .28; }
+.frame rect { fill: rgba(37,125,224,.045); stroke: var(--group-bd); stroke-dasharray: 5 4; }
+.frame text { font-size: 12px; fill: #1b64be; cursor: pointer; font-weight: 600; }
+.tag { font-size: 10px; font-weight: 700; fill: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ng-bundle viewer</h1>
+  <button id="btn-open" title="graph.json, manifest.json, plan.json, timings.json">Open files…</button>
+  <button id="btn-dir" title="a bundle directory">Open folder…</button>
+  <input id="file" type="file" multiple accept=".json,application/json" hidden>
+  <input id="dir" type="file" webkitdirectory hidden>
+  <span class="sep"></span>
+  <input id="search" type="search" placeholder="search op or param name (Enter: next)">
+  <span id="search-count" class="muted"></span>
+  <span class="sep"></span>
+  <label>color <select id="color">
+    <option value="kind">by kind</option>
+    <option value="fusion">by fusion group</option>
+    <option value="timing">by step time</option>
+  </select></label>
+  <select id="plan-select" title="which compiled plan" hidden></select>
+  <label class="chk"><input id="weights" type="checkbox" checked> params/consts</label>
+  <button id="btn-expand">Expand all</button>
+  <button id="btn-collapse">Collapse all</button>
+  <button id="btn-fit">Fit</button>
+</header>
+<main>
+  <div id="canvas">
+    <svg id="svg"><defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#9a9aa3"/></marker>
+      <marker id="arrow-hl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#191919"/></marker>
+    </defs><g id="vp"></g></svg>
+    <div id="drop">Drop a bundle folder here<br>(or graph.json, manifest.json, compiled/&lt;backend&gt;/plan.json, timings.json)</div>
+  </div>
+  <aside>
+    <div id="details"><p class="muted">Click a node for its attrs, inputs, outputs and shapes. Click a block to expand it.</p></div>
+    <div id="results"></div>
+    <div id="info"></div>
+    <div id="steps"></div>
+  </aside>
+</main>
+<script id="bundle-data" type="application/json">null</script>
+<script>
+"use strict";
+// ---------------------------------------------------------------- constants
+const NS = "http://www.w3.org/2000/svg";
+// categorical slots, fixed order (dataviz reference palette, light)
+const CAT = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"];
+// sequential blue, light -> dark (timing heat)
+const SEQ = ["#cce3fd", "#b6d5f8", "#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced",
+             "#257de0", "#2370cd", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e"];
+const NODE_H = 38, ROW = 74, GAP = 18, DUMMY_W = 4;
+const GROUP_RE = /^([A-Za-z_]\w*\.\d+)\./;      // "blocks.3.mha.Wq.W" -> "blocks.3"
+const GPREFIX = "\u0001group:";
+
+const S = {
+  graph: null, manifest: null, plans: [], planIdx: 0,
+  model: null, steps: null, color: "kind", showWeights: true,
+  selected: null, matches: [], matchPos: -1, stepOn: null,
+  view: { x: 40, y: 40, k: 1 }, layout: null, warnings: [],
+};
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmtShape = s => "[" + (s || []).join(",") + "]";
+const shortDt = d => ({ float32: "f32", float64: "f64", int64: "i64", int32: "i32", bool: "bool" }[d] || d || "");
+const numel = s => (s || []).reduce((a, b) => a * b, 1);
+const fmtMs = ms => ms == null ? "" : ms >= 10 ? ms.toFixed(1) + " ms" : ms >= 0.1 ? ms.toFixed(2) + " ms" : (ms * 1000).toFixed(0) + " µs";
+
+// ---------------------------------------------------------------- loading
+function classify(doc) {
+  if (!doc || typeof doc !== "object") return null;
+  if (doc.format === "ng-compiled-plan") return "plan";
+  if (doc.format === "ng-timings") return "timings";
+  if (Array.isArray(doc.nodes) && Array.isArray(doc.outputs)) return "graph";
+  if (doc.files && doc.format === "ng-bundle") return "manifest";
+  return null;
+}
+
+// docs: [{name, doc}] from files the user picked or dropped
+function loadDocs(docs) {
+  const plans = [], timings = [];
+  let graph = null, manifest = null;
+  const skipped = [];
+  for (const { name, doc } of docs) {
+    const kind = classify(doc);
+    if (kind === "graph") graph = doc;
+    else if (kind === "manifest") manifest = doc;
+    else if (kind === "plan") plans.push({ label: name, plan: doc, timings: null });
+    else if (kind === "timings") timings.push({ name, doc });
+    else skipped.push(name);
+  }
+  // a timings.json goes with the plan in the same directory, else same backend
+  for (const t of timings) {
+    const dir = t.name.replace(/[^/]*$/, "");
+    let p = plans.find(p => p.label.replace(/[^/]*$/, "") === dir && !p.timings)
+         || plans.find(p => p.plan.backend === t.doc.backend && !p.timings);
+    if (!p && !graph && S.plans.length) p = S.plans.find(p => p.plan && p.plan.backend === t.doc.backend);
+    if (p) p.timings = t.doc; else plans.push({ label: t.name, plan: null, timings: t.doc });
+  }
+  const data = {
+    graph: graph || S.graph, manifest: manifest || (graph ? null : S.manifest),
+    plans: plans.length ? plans : (graph ? [] : S.plans),
+  };
+  if (!data.graph) {
+    alert("No graph.json found" + (skipped.length ? " (ignored: " + skipped.join(", ") + ")" : ""));
+    return;
+  }
+  setData(data);
+}
+
+function setData(data) {
+  S.graph = data.graph; S.manifest = data.manifest || null;
+  S.plans = (data.plans || []).map(p => ({ label: p.label || (p.plan && p.plan.backend) || "plan", plan: p.plan || null, timings: p.timings || null }));
+  S.planIdx = 0; S.selected = null; S.stepOn = null;
+  S.model = buildModel(S.graph);
+  const sel = $("#plan-select");
+  sel.innerHTML = S.plans.map((p, i) => `<option value="${i}">${esc(p.label)}</option>`).join("");
+  sel.hidden = S.plans.length < 2;
+  usePlan(0, true);
+  $("#drop").classList.add("hidden");
+  renderInfo();
+  $("#details").innerHTML = '<p class="muted">Click a node for its attrs, inputs, outputs and shapes. Click a block to expand it.</p>';
+  relayout(true);
+  document.body.dataset.status = "ok";
+}
+
+function usePlan(i, pickColor) {
+  S.planIdx = i;
+  S.steps = buildSteps(S.plans[i]);
+  if (pickColor) S.color = S.steps && S.steps.hasMs ? "timing" : S.steps ? "fusion" : "kind";
+  for (const o of $("#color").options) o.disabled = o.value === "fusion" ? !S.steps : o.value === "timing" ? !(S.steps && S.steps.hasMs) : false;
+  if ($("#color").querySelector(`option[value=${S.color}]`).disabled) S.color = "kind";
+  $("#color").value = S.color;
+}
+
+async function readFileList(files) {
+  const docs = [];
+  for (const f of files) {
+    const path = f.webkitRelativePath || f._path || f.name;
+    const base = path.split("/").pop();
+    const fromDir = path.includes("/");
+    // in a folder only the bundle's own JSON (skip the tokenizer and friends)
+    if (!/\.json$/i.test(base) || (fromDir && !/^(graph|manifest|plan|timings)\.json$/.test(base))) continue;
+    try { docs.push({ name: path, doc: JSON.parse(await f.text()) }); }
+    catch (e) { alert(path + ": not JSON (" + e.message + ")"); }
+  }
+  loadDocs(docs);
+}
+
+function entryFiles(entry, prefix) {
+  return new Promise(resolve => {
+    if (entry.isFile) entry.file(f => { f._path = prefix + entry.name; resolve([f]); }, () => resolve([]));
+    else if (entry.isDirectory) {
+      const reader = entry.createReader(), all = [];
+      const next = () => reader.readEntries(async ents => {
+        if (!ents.length) {
+          const lists = await Promise.all(all.map(e => entryFiles(e, prefix + entry.name + "/")));
+          resolve(lists.flat());
+        } else { all.push(...ents); next(); }
+      }, () => resolve([]));
+      next();
+    } else resolve([]);
+  });
+}
+
+// ---------------------------------------------------------------- model
+function buildModel(g) {
+  const items = new Map(), order = [];
+  const add = it => { it.in = it.in || []; it.out = []; items.set(it.id, it); order.push(it); };
+  for (const d of g.inputs || []) add({ id: d.id, kind: "input", shape: d.shape, dtype: d.dtype });
+  for (const d of g.params || []) add({ id: d.id, kind: "param", shape: d.shape, dtype: d.dtype });
+  for (const d of g.consts || []) add({ id: d.id, kind: "const", shape: d.shape, dtype: d.dtype, value: d.value });
+  for (const n of g.nodes) add({ id: n.id, kind: "op", op: n.op, shape: n.shape, dtype: g.dtype || "", attr: n.attr || {}, in: n.in.slice() });
+  for (const it of order) for (const i of it.in) { const s = items.get(i); if (s) s.out.push(it.id); }
+  (g.outputs || []).forEach((o, k) => { const it = items.get(o); if (it) it.outIndex = k; });
+
+  // repeated blocks: a param "blocks.N.*" is in group "blocks.N"; an op is in
+  // the group of its params (all the same group), else, with no params, in
+  // the latest group among its op inputs (the residual add that starts the
+  // next block's stream belongs to that block).
+  const gOrder = new Map();
+  for (const it of order) if (it.kind === "param") {
+    const m = GROUP_RE.exec(it.id); it.group = m ? m[1] : null;
+    if (it.group && !gOrder.has(it.group)) gOrder.set(it.group, gOrder.size);
+  }
+  for (const it of order) {
+    if (it.kind !== "op") continue;
+    const ins = it.in.map(i => items.get(i)).filter(Boolean);
+    const ps = ins.filter(x => x.kind === "param");
+    if (ps.length) { const gs = new Set(ps.map(p => p.group)); it.group = gs.size === 1 ? [...gs][0] : null; }
+    else {
+      let best = null;
+      for (const x of ins) if (x.kind === "op" && x.group && (best === null || gOrder.get(x.group) > gOrder.get(best))) best = x.group;
+      it.group = best;
+    }
+  }
+  for (const it of order) if (it.kind === "const" || it.kind === "input") {
+    const gs = new Set(it.out.map(o => items.get(o).group));
+    it.group = it.kind === "const" && gs.size === 1 ? [...gs][0] : null;
+  }
+  const groups = {};
+  for (const it of order) if (it.group) {
+    (groups[it.group] = groups[it.group] || { key: it.group, members: [], ops: 0, collapsed: true }).members.push(it.id);
+    if (it.kind === "op") groups[it.group].ops++;
+  }
+  for (const k of Object.keys(groups)) if (!groups[k].ops) {      // params only: not a block
+    for (const id of groups[k].members) items.get(id).group = null;
+    delete groups[k];
+  }
+  const nGroups = Object.keys(groups).length;
+  for (const k in groups) groups[k].collapsed = nGroups >= 2;    // a lone group starts open
+  return { items, order, groups };
+}
+
+// fusion steps of the chosen plan, with ms from plan.json (optional "ms") or timings.json
+function buildSteps(entry) {
+  if (!entry) return null;
+  const steps = [];
+  if (entry.plan && Array.isArray(entry.plan.fusion_map))
+    entry.plan.fusion_map.forEach((s, i) => steps.push({ i, kind: s.kind, name: s.name, members: s.members || [], ms: typeof s.ms === "number" ? s.ms : null }));
+  const byMember = new Map();
+  for (const s of steps) for (const m of s.members) byMember.set(m, s);
+  S.warnings = [];
+  const t = entry.timings;
+  if (t && Array.isArray(t.steps)) {
+    if (entry.plan && t.bundle && entry.plan.bundle && t.bundle.graph_sha256 !== entry.plan.bundle.graph_sha256)
+      S.warnings.push("timings.json was measured on a different graph.json than plan.json");
+    if (entry.plan && t.compiler && entry.plan.compiler && t.compiler !== entry.plan.compiler)
+      S.warnings.push("timings.json was made by different compiler source than plan.json (fusion may differ)");
+    for (const ts of t.steps) {
+      const s = ts.members && ts.members.length ? byMember.get(ts.members[0]) : null;
+      if (s) s.ms = ts.ms;
+      else {
+        const ns = { i: steps.length, kind: ts.kind || "step", name: ts.name || null, members: ts.members || [], ms: ts.ms };
+        steps.push(ns); for (const m of ns.members) byMember.set(m, ns);
+      }
+    }
+  }
+  if (!steps.length) return null;
+  let k = 0;
+  for (const s of steps) if (s.kind === "kernel") s.k = k++;
+  const ms = steps.map(s => s.ms).filter(x => typeof x === "number");
+  if (S.graph) {
+    const known = new Set(S.graph.nodes.map(n => n.id));
+    const missing = steps.flatMap(s => s.members).filter(m => !known.has(m));
+    if (missing.length) S.warnings.push(`${missing.length} plan members are not in graph.json (another bundle?): ${missing.slice(0, 5).join(", ")}`);
+  }
+  return { list: steps, byMember, kernels: k, hasMs: ms.length > 0, maxMs: ms.length ? Math.max(...ms) : 0,
+           totalMs: ms.reduce((a, b) => a + b, 0) };
+}
+
+// ---------------------------------------------------------------- visible graph + layout
+function rep(id) {
+  const it = S.model.items.get(id);
+  if (!it) return null;
+  if ((it.kind === "param" || it.kind === "const") && !S.showWeights) return null;
+  if (it.group && S.model.groups[it.group].collapsed) return GPREFIX + it.group;
+  return id;
+}
+
+function visibleGraph() {
+  const vis = new Map(), edges = new Map();
+  for (const it of S.model.order) {
+    const r = rep(it.id);
+    if (r === null || vis.has(r)) continue;
+    vis.set(r, r.startsWith(GPREFIX) ? { id: r, kind: "group", group: S.model.groups[it.group] } : { id: r, kind: it.kind, item: it });
+  }
+  for (const it of S.model.order) {
+    if (it.kind !== "op") continue;
+    const v = rep(it.id);
+    for (const i of it.in) {
+      const u = rep(i);
+      if (u && v && u !== v) edges.set(u + "\u0000" + v, { u, v, w: vis.get(u).kind === "param" || vis.get(u).kind === "const" });
+    }
+  }
+  return { nodes: [...vis.values()], edges: [...edges.values()] };
+}
+
+let measureCtx = null;
+function textW(s, font) {
+  measureCtx = measureCtx || document.createElement("canvas").getContext("2d");
+  measureCtx.font = font;
+  return measureCtx.measureText(s).width;
+}
+
+function labels(n) {
+  if (n.kind === "group") {
+    const g = n.group, ms = groupMs(g), st = groupSteps(g);
+    let sub = `${g.ops} ops`;
+    if (S.color === "fusion" && st) sub += ` · ${st.filter(s => s.kind === "kernel").length} kernels`;
+    if (S.color === "timing" && ms != null) sub += ` · ${fmtMs(ms)}`;
+    return [`▸ ${g.key}`, sub];
+  }
+  const it = n.item;
+  const shape = fmtShape(it.shape) + " " + shortDt(it.dtype);
+  if (it.kind === "op") {
+    let sub = shape;
+    const s = S.steps && S.steps.byMember.get(it.id);
+    if (S.color === "fusion" && s && s.kind === "kernel") sub = `K${s.k} · ` + sub;
+    if (S.color === "timing" && s && s.ms != null) sub = fmtMs(s.ms) + (s.members.length > 1 ? "*" : "") + " · " + sub;
+    return [`${it.op}  ${it.id}`, sub];
+  }
+  return [it.id, (it.kind === "input" ? "input " : "") + shape];
+}
+
+function layout(V) {
+  const nodes = V.nodes, byId = new Map();
+  nodes.forEach((n, i) => { n.pos0 = i; n.preds = []; n.succs = []; byId.set(n.id, n); });
+  for (const e of V.edges) { byId.get(e.u).succs.push(byId.get(e.v)); byId.get(e.v).preds.push(byId.get(e.u)); }
+  const isW = n => n.kind === "param" || n.kind === "const";
+  // topological order (Kahn; definition order breaks ties). Leftovers (a cycle
+  // made by collapsing) are appended and their back edges ignored for layering.
+  const indeg = new Map(nodes.map(n => [n, n.preds.length])), topo = [], ready = nodes.filter(n => !n.preds.length);
+  const seen = new Set();
+  while (ready.length) {
+    ready.sort((a, b) => a.pos0 - b.pos0);
+    const n = ready.shift(); topo.push(n); seen.add(n);
+    for (const s of n.succs) { indeg.set(s, indeg.get(s) - 1); if (!indeg.get(s)) ready.push(s); }
+  }
+  for (const n of nodes) if (!seen.has(n)) topo.push(n);
+  topo.forEach((n, i) => n.topo = i);
+  // layers: longest path over op edges; a param/const sits one row above its first consumer
+  for (const n of topo) {
+    if (isW(n)) continue;
+    let L = 0, hasW = false;
+    for (const p of n.preds) { if (isW(p)) hasW = true; else if (p.topo < n.topo) L = Math.max(L, p.layer + 1); }
+    n.layer = hasW ? Math.max(L, 1) : L;
+  }
+  for (const n of topo) if (isW(n)) n.layer = n.succs.length ? Math.max(0, Math.min(...n.succs.map(s => s.layer)) - 1) : 0;
+  // long edges get one dummy per row they cross
+  const segs = [], paths = [];
+  let nd = 0;
+  for (const e of V.edges) {
+    const u = byId.get(e.u), v = byId.get(e.v), chain = [u];
+    if (v.layer > u.layer + 1)
+      for (let l = u.layer + 1; l < v.layer; l++) chain.push({ id: "d" + nd++, dummy: true, layer: l, topo: u.topo + 0.5, preds: [], succs: [] });
+    chain.push(v);
+    paths.push({ e, chain, back: v.layer <= u.layer });
+    if (v.layer > u.layer) for (let k = 0; k + 1 < chain.length; k++) segs.push([chain[k], chain[k + 1]]);
+  }
+  const all = nodes.concat(paths.flatMap(p => p.chain.filter(c => c.dummy)));
+  for (const n of all) { n.up = []; n.down = []; }
+  for (const [a, b] of segs) { a.down.push(b); b.up.push(a); }
+  const nL = Math.max(0, ...all.map(n => n.layer)) + 1;
+  const layers = Array.from({ length: nL }, () => []);
+  for (const n of all) layers[n.layer].push(n);
+  for (const L of layers) { L.sort((a, b) => a.topo - b.topo); L.forEach((n, i) => n.ord = i); }
+  // crossing reduction: barycenter sweeps down and up
+  for (let it = 0; it < 12; it++) {
+    const down = it % 2 === 0;
+    const seq = down ? layers.slice(1) : layers.slice(0, -1).reverse();
+    for (const L of seq) {
+      for (const n of L) { const nb = down ? n.up : n.down; n.bc = nb.length ? nb.reduce((a, m) => a + m.ord, 0) / nb.length : n.ord; }
+      L.sort((a, b) => a.bc - b.bc || a.ord - b.ord);
+      L.forEach((n, i) => n.ord = i);
+    }
+  }
+  // widths
+  for (const n of all) {
+    if (n.dummy) { n.w = DUMMY_W; continue; }
+    const [a, b] = labels(n);
+    n.labels = [a, b];
+    n.w = Math.max(64, Math.ceil(Math.max(textW(a, "600 12px system-ui, sans-serif"), textW(b, "10.5px Consolas, monospace"))) + 20);
+  }
+  const sep = (a, b) => (a.w + b.w) / 2 + (a.dummy && b.dummy ? 6 : GAP);
+  for (const L of layers) { let x = 0; L.forEach((n, i) => { if (i) x += sep(L[i - 1], n); n.x = x; }); const c = x / 2; L.forEach(n => n.x -= c); }
+  // x: pull each node toward its neighbours' mean, keep order and spacing
+  const place = (L, want) => {
+    const a = want.slice(), b = want.slice();
+    for (let i = 1; i < L.length; i++) a[i] = Math.max(a[i], a[i - 1] + sep(L[i - 1], L[i]));
+    for (let i = L.length - 2; i >= 0; i--) b[i] = Math.min(b[i], b[i + 1] - sep(L[i], L[i + 1]));
+    L.forEach((n, i) => n.x = (a[i] + b[i]) / 2);
+  };
+  for (let it = 0; it < 24; it++) {
+    const mode = it < 16 ? (it % 2 ? "down" : "up") : "both";
+    const seq = mode === "up" ? layers.slice().reverse() : layers;
+    for (const L of seq) {
+      const want = L.map(n => {
+        const nb = mode === "down" ? n.up : mode === "up" ? n.down : n.up.concat(n.down);
+        return nb.length ? nb.reduce((a, m) => a + m.x, 0) / nb.length : n.x;
+      });
+      place(L, want);
+    }
+  }
+  for (const n of all) n.y = n.layer * ROW;
+  const xs = all.map(n => n.x - n.w / 2), xe = all.map(n => n.x + n.w / 2);
+  return { nodes, byId, paths, layers,
+           bbox: { x0: Math.min(...xs, 0), x1: Math.max(...xe, 0), y0: -NODE_H, y1: (nL - 1) * ROW + NODE_H } };
+}
+
+// ---------------------------------------------------------------- colors
+function groupSteps(g) {
+  if (!S.steps) return null;
+  const seen = new Set();
+  for (const id of g.members) { const s = S.steps.byMember.get(id); if (s) seen.add(s); }
+  return [...seen];
+}
+function groupMs(g) {
+  const st = groupSteps(g);
+  if (!st || !S.steps.hasMs) return null;
+  return st.reduce((a, s) => a + (s.ms || 0), 0);
+}
+function heat(ms, max) {
+  if (ms == null || !max) return null;
+  return SEQ[Math.min(SEQ.length - 1, Math.round(Math.sqrt(ms / max) * (SEQ.length - 1)))];
+}
+// {fill, stroke, band, dark} overrides for a node in the current color mode
+function nodeColor(n) {
+  if (S.color === "kind" || !S.steps) return null;
+  if (n.kind === "group") {
+    if (S.color !== "timing") return null;
+    const ms = groupMs(n.group), max = Math.max(S.steps.maxMs, ...Object.values(S.model.groups).map(groupMs));
+    const f = heat(ms, max);
+    return f ? { fill: f, dark: SEQ.indexOf(f) >= 7 } : null;
+  }
+  if (n.kind !== "op") return null;
+  const s = S.steps.byMember.get(n.item.id);
+  if (!s) return null;
+  if (S.color === "fusion") {
+    if (s.kind === "kernel") { const c = CAT[s.k % CAT.length]; return { fill: c + "33", stroke: c, band: c }; }
+    if (s.kind === "folded") return { fill: "#ececef", stroke: "#8a8a94", dash: "2 2" };
+    if (s.kind === "alias") return { fill: "#fff", stroke: "#8a8a94", dash: "6 3" };
+    if (s.kind === "host") return { fill: "#fff", stroke: "#b8860b", dash: "1 2" };
+    return null;
+  }
+  const f = heat(s.ms, S.steps.maxMs);
+  return f ? { fill: f, dark: SEQ.indexOf(f) >= 7 } : null;
+}
+
+// ---------------------------------------------------------------- render
+function el(name, attrs, parent) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function relayout(fit) {
+  if (!S.model) return;
+  S.layout = layout(visibleGraph());
+  draw();
+  if (fit) fitView();
+}
+
+function draw() {
+  const vp = $("#vp"); vp.textContent = "";
+  const Ly = S.layout, sel = S.selected;
+  const matchIds = new Set(S.matches);
+  const stepMembers = S.stepOn ? new Set(S.stepOn.members) : null;
+  // frames of expanded groups
+  const fr = el("g", {}, vp);
+  for (const g of Object.values(S.model.groups)) {
+    if (g.collapsed) continue;
+    const ns = g.members.map(id => Ly.byId.get(id)).filter(Boolean);
+    if (!ns.length) continue;
+    const x0 = Math.min(...ns.map(n => n.x - n.w / 2)) - 10, x1 = Math.max(...ns.map(n => n.x + n.w / 2)) + 10;
+    const y0 = Math.min(...ns.map(n => n.y)) - NODE_H / 2 - 20, y1 = Math.max(...ns.map(n => n.y)) + NODE_H / 2 + 8;
+    const f = el("g", { class: "frame" }, fr);
+    el("rect", { x: x0, y: y0, width: x1 - x0, height: y1 - y0, rx: 8 }, f);
+    const t = el("text", { x: x0 + 8, y: y0 + 14 }, f);
+    t.textContent = `▾ ${g.key}  (${g.ops} ops; click to collapse)`;
+    t.addEventListener("click", ev => { ev.stopPropagation(); g.collapsed = true; relayout(false); });
+  }
+  // edges
+  const eg = el("g", {}, vp);
+  const selRep = sel ? rep(sel) : null;
+  for (const p of Ly.paths) {
+    const pts = p.chain.map((n, k) => ({ x: n.x, y: n.dummy ? n.y : n.y + (k === 0 ? NODE_H / 2 : -NODE_H / 2) }));
+    let d = `M${pts[0].x},${pts[0].y}`;
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1], b = pts[k], my = (a.y + b.y) / 2;
+      d += p.back ? ` L${b.x},${b.y}` : ` C${a.x},${my} ${b.x},${my} ${b.x},${b.y}`;
+    }
+    const hl = selRep && (p.e.u === selRep || p.e.v === selRep);
+    el("path", { d, class: "edge" + (p.e.w ? " w" : "") + (hl ? " hl" : ""), "marker-end": hl ? "url(#arrow-hl)" : "url(#arrow)" }, eg);
+  }
+  // nodes
+  const ng = el("g", {}, vp);
+  for (const n of Ly.nodes) {
+    const it = n.item, c = nodeColor(n);
+    let cls = "node k-" + n.kind;
+    if (it && it.outIndex !== undefined) cls += " out";
+    if (n.id === selRep) cls += " sel";
+    const isMatch = n.kind === "group" ? n.group.members.some(m => matchIds.has(m)) : matchIds.has(n.id);
+    if (isMatch) cls += " match";
+    if (stepMembers && !(n.kind === "group" ? n.group.members.some(m => stepMembers.has(m)) : stepMembers.has(n.id))) cls += " dim";
+    const g = el("g", { class: cls, transform: `translate(${n.x - n.w / 2},${n.y - NODE_H / 2})` }, ng);
+    el("rect", { class: "ring", x: -4, y: -4, width: n.w + 8, height: NODE_H + 8, rx: 9 }, g);
+    const box = el("rect", { class: "box", width: n.w, height: NODE_H, rx: n.kind === "param" ? 12 : 5 }, g);
+    if (c) {
+      if (c.fill) box.style.fill = c.fill;
+      if (c.stroke && !g.classList.contains("sel")) box.style.stroke = c.stroke;
+      if (c.dash) box.style.strokeDasharray = c.dash;
+      if (c.band) el("rect", { x: 0, y: 0, width: 5, height: NODE_H, rx: 2, fill: c.band }, g);
+    }
+    const [a, b] = n.labels;
+    const t1 = el("text", { x: 10, y: 15, class: (it && it.kind === "op") || n.kind === "group" ? "op" : "" }, g);
+    t1.textContent = a;
+    const t2 = el("text", { x: 10, y: 30, class: "sub" }, g);
+    t2.textContent = b;
+    if (c && c.dark) { t1.classList.add("dark"); t2.classList.add("dark"); }
+    if (it && it.outIndex !== undefined) {
+      el("rect", { x: n.w - 34, y: -8, width: 34, height: 14, rx: 7, fill: "#ec4647" }, g);
+      const t = el("text", { x: n.w - 29, y: 3, class: "tag" }, g); t.textContent = "OUT" + (S.graph.outputs.length > 1 ? it.outIndex : "");
+    }
+    if (it && it.kind === "input") {
+      el("rect", { x: n.w - 28, y: -8, width: 28, height: 14, rx: 7, fill: "#00896e" }, g);
+      const t = el("text", { x: n.w - 23, y: 3, class: "tag" }, g); t.textContent = "IN";
+    }
+    const title = el("title", {}, g);
+    title.textContent = n.kind === "group" ? `${n.group.key}: ${n.group.ops} ops (click to expand)` : `${it.id}${it.op ? " = " + it.op : ""} ${fmtShape(it.shape)} ${it.dtype}`;
+    g.addEventListener("click", ev => {
+      ev.stopPropagation();
+      if (n.kind === "group") { n.group.collapsed = false; showGroup(n.group); relayout(false); }
+      else select(it.id, false);
+    });
+  }
+  applyView();
+  renderLegend();
+}
+
+// ---------------------------------------------------------------- view
+function applyView() { $("#vp").setAttribute("transform", `translate(${S.view.x},${S.view.y}) scale(${S.view.k})`); }
+function fitView() {
+  if (!S.layout) return;
+  const r = $("#svg").getBoundingClientRect(), b = S.layout.bbox;
+  const w = b.x1 - b.x0 + 60, h = b.y1 - b.y0 + 60;
+  const k = Math.min(1.4, r.width / w, r.height / h);
+  S.view = { k, x: (r.width - (b.x1 + b.x0) * k) / 2, y: 30 - b.y0 * k };
+  if (h * k < r.height) S.view.y = (r.height - (b.y1 + b.y0) * k) / 2;
+  applyView();
+}
+function centerOn(id) {
+  const n = S.layout && S.layout.byId.get(rep(id));
+  if (!n) return;
+  const r = $("#svg").getBoundingClientRect();
+  S.view.k = Math.max(S.view.k, 0.8);
+  S.view.x = r.width / 2 - n.x * S.view.k; S.view.y = r.height / 2 - n.y * S.view.k;
+  applyView();
+}
+
+// ---------------------------------------------------------------- selection + panels
+function reveal(id) {               // expand the group that hides id; true if the layout changed
+  const it = S.model.items.get(id);
+  let changed = false;
+  if (it && it.group && S.model.groups[it.group].collapsed) { S.model.groups[it.group].collapsed = false; changed = true; }
+  if (it && (it.kind === "param" || it.kind === "const") && !S.showWeights) { S.showWeights = true; $("#weights").checked = true; changed = true; }
+  return changed;
+}
+
+function select(id, center) {
+  if (!S.model.items.has(id)) return;
+  const changed = reveal(id);
+  S.selected = id;
+  if (changed) relayout(false); else draw();
+  if (center) centerOn(id);
+  showItem(S.model.items.get(id));
+}
+
+const idLink = id => `<a class="id" data-id="${esc(id)}">${esc(id)}</a>`;
+function idRow(id) {
+  const it = S.model.items.get(id);
+  if (!it) return `<li>${esc(id)} <span class="warn">(unknown)</span></li>`;
+  const what = it.kind === "op" ? it.op : it.kind;
+  return `<li>${idLink(id)} <span class="muted">${esc(what)}</span> <code>${fmtShape(it.shape)} ${shortDt(it.dtype)}</code></li>`;
+}
+function stepHtml(s) {
+  if (!s) return "";
+  const sw = s.kind === "kernel" ? `<span class="swatch" style="background:${CAT[s.k % CAT.length]}"></span> K${s.k} ` : "";
+  return `<tr><td>fusion</td><td>${sw}<b>${esc(s.name || "-")}</b> <span class="badge">${esc(s.kind)}</span> step ${s.i}${s.ms != null ? " · " + fmtMs(s.ms) : ""}<br>${s.members.map(idLink).join(" + ")}</td></tr>`;
+}
+
+function showItem(it) {
+  const rows = [];
+  rows.push(`<tr><td>id</td><td><code>${esc(it.id)}</code></td></tr>`);
+  rows.push(`<tr><td>kind</td><td>${it.kind}${it.outIndex !== undefined ? ` · <b>graph output ${it.outIndex}</b>` : ""}</td></tr>`);
+  if (it.op) rows.push(`<tr><td>op</td><td><b>${esc(it.op)}</b></td></tr>`);
+  rows.push(`<tr><td>shape</td><td><code>${fmtShape(it.shape)}</code> ${esc(it.dtype)} <span class="muted">(${numel(it.shape).toLocaleString()} elements)</span></td></tr>`);
+  if (it.kind === "param") rows.push(`<tr><td>param</td><td><code>${esc(it.id)}</code></td></tr>`);
+  if (it.group) rows.push(`<tr><td>block</td><td>${esc(it.group)}</td></tr>`);
+  if (it.kind === "op") {
+    const ps = it.in.filter(i => (S.model.items.get(i) || {}).kind === "param");
+    if (ps.length) rows.push(`<tr><td>params</td><td>${ps.map(idLink).join("<br>")}</td></tr>`);
+    if (Object.keys(it.attr).length) rows.push(`<tr><td>attr</td><td><pre>${esc(JSON.stringify(it.attr, null, 1))}</pre></td></tr>`);
+    if (S.steps) rows.push(stepHtml(S.steps.byMember.get(it.id)));
+  }
+  if (it.value !== undefined) rows.push(`<tr><td>value</td><td><pre>${esc(JSON.stringify(it.value).slice(0, 2000))}</pre></td></tr>`);
+  let h = `<h2>${esc(it.kind === "op" ? it.op : it.kind)} ${esc(it.id)}</h2><table class="kv">${rows.join("")}</table>`;
+  if (it.in.length) h += `<h2>inputs (${it.in.length})</h2><ul class="list">${it.in.map(idRow).join("")}</ul>`;
+  h += `<h2>used by (${it.out.length})</h2><ul class="list">${it.out.map(idRow).join("") || '<li class="muted">nothing' + (it.outIndex !== undefined ? " (graph output)" : "") + "</li>"}</ul>`;
+  $("#details").innerHTML = h;
+}
+
+function showGroup(g) {
+  const ops = g.members.filter(id => S.model.items.get(id).kind === "op");
+  const ps = g.members.filter(id => S.model.items.get(id).kind === "param");
+  const n = ps.reduce((a, id) => a + numel(S.model.items.get(id).shape), 0);
+  const ms = groupMs(g);
+  $("#details").innerHTML = `<h2>${esc(g.key)}</h2><table class="kv">
+    <tr><td>ops</td><td>${ops.length}</td></tr><tr><td>params</td><td>${ps.length} (${n.toLocaleString()} values)</td></tr>
+    ${ms != null ? `<tr><td>time</td><td>${fmtMs(ms)}</td></tr>` : ""}</table>
+    <h2>params</h2><ul class="list">${ps.map(idRow).join("")}</ul>
+    <h2>ops</h2><ul class="list">${ops.map(idRow).join("")}</ul>`;
+}
+
+function renderInfo() {
+  const g = S.graph, m = S.manifest, M = S.model;
+  const ops = {};
+  for (const n of g.nodes) ops[n.op] = (ops[n.op] || 0) + 1;
+  const nParam = (g.params || []).reduce((a, d) => a + numel(d.shape), 0);
+  const io = list => (list || []).map(d => `<code>${esc(d.id)} ${fmtShape(d.shape)} ${shortDt(d.dtype)}</code>`).join("<br>");
+  let h = `<h2>bundle</h2><table class="kv">`;
+  if (m) h += `<tr><td>name</td><td><b>${esc(m.name)}</b></td></tr><tr><td>format</td><td>${esc(m.format)} v${esc(m.format_version)}</td></tr>`;
+  else h += `<tr><td></td><td class="muted">no manifest.json loaded</td></tr>`;
+  h += `<tr><td>dtype</td><td>${esc(g.dtype || "")}</td></tr>
+    <tr><td>inputs</td><td>${io(g.inputs)}</td></tr>
+    <tr><td>outputs</td><td>${(m && m.outputs ? io(m.outputs) : g.outputs.map(idLink).join(", "))}</td></tr>
+    <tr><td>nodes</td><td>${g.nodes.length} ops, ${(g.params || []).length} params (${nParam.toLocaleString()} values), ${(g.consts || []).length} consts</td></tr>
+    <tr><td>blocks</td><td>${Object.keys(M.groups).length ? Object.keys(M.groups).map(esc).join(", ") : '<span class="muted">none</span>'}</td></tr>
+    <tr><td>ops</td><td>${Object.entries(ops).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${esc(k)}&nbsp;${v}`).join(", ")}</td></tr>`;
+  if (m && m.files) h += `<tr><td>files</td><td>${Object.entries(m.files).map(([f, d]) => `<code>${esc(f)}</code> ${(d.bytes / 1024).toFixed(0)} KiB`).join("<br>")}</td></tr>`;
+  h += "</table>";
+  $("#info").innerHTML = h;
+  renderSteps();
+}
+
+function renderSteps() {
+  const st = S.steps, entry = S.plans[S.planIdx];
+  if (!st) { $("#steps").innerHTML = '<h2>fusion</h2><p class="muted">Load compiled/&lt;backend&gt;/plan.json to see the kernels, and timings.json for step times.</p>'; return; }
+  const plan = entry.plan, t = entry.timings;
+  let h = `<h2>fusion${plan ? " · " + esc(plan.backend) : ""}</h2><p>`;
+  if (plan) h += `${st.list.reduce((a, s) => a + s.members.length, 0)} original nodes → <b>${st.kernels} kernels</b>, ${st.list.length} steps. `;
+  if (t) h += `<br>timings: ${esc(t.device || "?")} ${esc(t.stat || "")} of ${esc(t.runs || "?")} runs, total <b>${fmtMs(st.totalMs)}</b>`;
+  h += "</p>" + S.warnings.map(w => `<p class="warn">⚠ ${esc(w)}</p>`).join("");
+  h += `<label class="chk"><input id="all-steps" type="checkbox" ${S.allSteps ? "checked" : ""}> all steps</label>
+        ${st.hasMs ? `<label class="chk"><input id="sort-ms" type="checkbox" ${S.sortMs ? "checked" : ""}> slowest first</label>` : ""}`;
+  let list = st.list.filter(s => S.allSteps || s.kind === "kernel" || (st.hasMs && S.sortMs));
+  if (S.sortMs && st.hasMs) list = list.slice().sort((a, b) => (b.ms || 0) - (a.ms || 0));
+  if (!list.length) h += '<p class="muted">no kernels in this plan (tick "all steps")</p>';
+  h += list.map(s => {
+    const sw = s.kind === "kernel" ? `<span class="swatch" style="background:${CAT[s.k % CAT.length]}"></span><b>K${s.k}</b>` : `<span class="swatch" style="border:1px solid #aaa"></span>`;
+    const ops = s.members.map(m => { const it = S.model.items.get(m); return `${esc(m)}:${esc(it ? it.op : "?")}`; }).join(" + ");
+    const bar = s.ms != null && st.maxMs ? `<div class="bar" title="${fmtMs(s.ms)}"><div style="width:${(100 * s.ms / st.maxMs).toFixed(1)}%"></div></div>` : "";
+    return `<div class="step${S.stepOn === s ? " on" : ""}" data-step="${s.i}"><div class="head">${sw} <span class="mono">${esc(s.name || "-")}</span> <span class="badge">${esc(s.kind)}</span><span style="margin-left:auto">${fmtMs(s.ms)}</span></div><div class="mono muted">${ops}</div>${bar}</div>`;
+  }).join("");
+  $("#steps").innerHTML = h;
+  $("#all-steps").onchange = e => { S.allSteps = e.target.checked; renderSteps(); };
+  if ($("#sort-ms")) $("#sort-ms").onchange = e => { S.sortMs = e.target.checked; renderSteps(); };
+}
+
+function renderLegend() {
+  let h = "";
+  if (S.color === "fusion" && S.steps) {
+    h = `<div class="legend"><span><span class="swatch" style="background:${CAT[0]}"></span>kernel K<i>n</i> (color = K<i>n</i> mod ${CAT.length}; the K number is on the node)</span>
+      <span><span class="swatch" style="background:#ececef;border:1px dashed #8a8a94"></span>folded</span><span><span class="swatch" style="border:1px dashed #8a8a94"></span>alias / host</span><span><span class="swatch" style="border:1px solid #55555e"></span>eager</span></div>`;
+  } else if (S.color === "timing" && S.steps) {
+    h = `<div class="legend"><span>step time 0</span><span class="ramp">${SEQ.map(c => `<div style="background:${c}"></div>`).join("")}</span><span>${fmtMs(S.steps.maxMs)} (sqrt scale; * = step shared by several nodes)</span></div>`;
+  } else {
+    h = `<div class="legend"><span><span class="swatch" style="background:#fff;border:1px solid #55555e"></span>op</span>
+      <span><span class="swatch" style="background:var(--param-bg);border:1px solid var(--param-bd)"></span>param</span>
+      <span><span class="swatch" style="background:var(--const-bg);border:1px dashed var(--const-bd)"></span>const</span>
+      <span><span class="swatch" style="background:var(--input-bg);border:2px solid var(--input-bd)"></span>input</span>
+      <span><span class="swatch" style="border:2px solid var(--out-bd)"></span>output</span>
+      <span><span class="swatch" style="background:var(--group-bg);border:1px solid var(--group-bd)"></span>block</span></div>`;
+  }
+  let lg = $("#legend");
+  if (!lg) { lg = document.createElement("div"); lg.id = "legend"; lg.style.cssText = "position:absolute;left:10px;bottom:8px;background:rgba(255,255,255,.92);padding:4px 8px;border:1px solid #d9d9de;border-radius:6px"; $("#canvas").appendChild(lg); }
+  lg.innerHTML = h;
+}
+
+// ---------------------------------------------------------------- search
+function runSearch() {
+  const q = $("#search").value.trim().toLowerCase();
+  S.matches = []; S.matchPos = -1;
+  if (q && S.model) for (const it of S.model.order) {
+    if ((it.op && it.op.toLowerCase().includes(q)) || it.id.toLowerCase().includes(q)) S.matches.push(it.id);
+  }
+  $("#search-count").textContent = q ? `${S.matches.length} match${S.matches.length === 1 ? "" : "es"}` : "";
+  const shown = S.matches.slice(0, 60);
+  $("#results").innerHTML = q ? `<h2>search “${esc(q)}”</h2><ul class="list">${shown.map(idRow).join("")}${S.matches.length > shown.length ? `<li class="muted">… ${S.matches.length - shown.length} more</li>` : ""}</ul>` : "";
+  if (S.model) draw();
+}
+
+// ---------------------------------------------------------------- events
+function wire() {
+  $("#btn-open").onclick = () => $("#file").click();
+  $("#btn-dir").onclick = () => $("#dir").click();
+  $("#file").onchange = e => readFileList([...e.target.files]);
+  $("#dir").onchange = e => readFileList([...e.target.files]);
+  $("#color").onchange = e => { S.color = e.target.value; relayout(false); };
+  $("#plan-select").onchange = e => { usePlan(+e.target.value, false); renderSteps(); relayout(false); };
+  $("#weights").onchange = e => { S.showWeights = e.target.checked; relayout(true); };
+  $("#btn-expand").onclick = () => { if (!S.model) return; for (const g of Object.values(S.model.groups)) g.collapsed = false; relayout(true); };
+  $("#btn-collapse").onclick = () => { if (!S.model) return; for (const g of Object.values(S.model.groups)) g.collapsed = true; relayout(true); };
+  $("#btn-fit").onclick = fitView;
+  $("#search").oninput = runSearch;
+  $("#search").onkeydown = e => {
+    if (e.key !== "Enter" || !S.matches.length) return;
+    S.matchPos = (S.matchPos + (e.shiftKey ? S.matches.length - 1 : 1)) % S.matches.length;
+    select(S.matches[S.matchPos], true);
+  };
+  document.addEventListener("click", e => {
+    const a = e.target.closest("a.id");
+    if (a) { select(a.dataset.id, true); return; }
+    const st = e.target.closest(".step");
+    if (st && S.steps) {
+      const s = S.steps.list[+st.dataset.step];
+      if (S.stepOn === s) { S.stepOn = null; draw(); renderSteps(); return; }
+      S.stepOn = s;
+      let changed = false;
+      for (const m of s.members) changed = reveal(m) || changed;
+      if (changed) relayout(false); else draw();
+      if (s.members.length) { centerOn(s.members[0]); S.selected = s.members[s.members.length - 1]; draw(); showItem(S.model.items.get(S.selected)); }
+      renderSteps();
+    }
+  });
+  const svg = $("#svg");
+  let drag = null;
+  svg.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY, vx: S.view.x, vy: S.view.y, moved: false }; svg.classList.add("panning"); });
+  window.addEventListener("mousemove", e => {
+    if (!drag) return;
+    if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 3) drag.moved = true;
+    S.view.x = drag.vx + e.clientX - drag.x; S.view.y = drag.vy + e.clientY - drag.y; applyView();
+  });
+  window.addEventListener("mouseup", () => { svg.classList.remove("panning"); setTimeout(() => drag = null, 0); });
+  svg.addEventListener("click", () => {          // background click clears selection
+    if (drag && drag.moved) return;
+    if (S.selected || S.stepOn) { S.selected = null; S.stepOn = null; draw(); if (S.steps) renderSteps(); }
+  });
+  svg.addEventListener("wheel", e => {
+    e.preventDefault();
+    const r = svg.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    const k = Math.min(4, Math.max(0.05, S.view.k * Math.exp(-e.deltaY * 0.0015)));
+    S.view.x = mx - (mx - S.view.x) * k / S.view.k; S.view.y = my - (my - S.view.y) * k / S.view.k; S.view.k = k;
+    applyView();
+  }, { passive: false });
+  const cv = $("#canvas");
+  cv.addEventListener("dragover", e => { e.preventDefault(); cv.classList.add("dragover"); });
+  cv.addEventListener("dragleave", () => cv.classList.remove("dragover"));
+  cv.addEventListener("drop", async e => {
+    e.preventDefault(); cv.classList.remove("dragover");
+    const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+    const files = entries.length ? (await Promise.all(entries.map(en => entryFiles(en, "")))).flat() : [...e.dataTransfer.files];
+    readFileList(files);
+  });
+  window.addEventListener("resize", () => S.layout && applyView());
+}
+
+wire();
+try {
+  const data = JSON.parse(document.getElementById("bundle-data").textContent);
+  if (data) setData(data);
+} catch (e) {
+  document.body.dataset.status = "error: " + e.message;
+  console.error(e);
+  $("#drop").textContent = "Could not read the embedded bundle: " + e.message;
+}
+</script>
+</body>
+</html>

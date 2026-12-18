@@ -25,6 +25,7 @@ CLI:
     python -m numpy_grad_compiler.bundle export-nami <nami model_dir> <out> [--batch 1]
     python -m numpy_grad_compiler.bundle check <bundle>
     python -m numpy_grad_compiler.bundle fusion-map <bundle> [--backend numpy]
+    python -m numpy_grad_compiler.bundle profile <bundle> [--backend numpy] [--runs 10]
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import json
 import os
 import shutil
 import sys
+import time
 import warnings
 import zipfile
 from pathlib import Path
@@ -48,6 +50,8 @@ FORMAT = "ng-bundle"
 FORMAT_VERSION = 1            # see "Versioning" in docs/bundle-format.md
 PLAN_FORMAT = "ng-compiled-plan"
 PLAN_VERSION = 1
+TIMINGS_FORMAT = "ng-timings"
+TIMINGS_VERSION = 1
 IR_VERSION = 0                # the graph's own "version" (validate.py)
 
 MANIFEST, GRAPH, WEIGHTS = "manifest.json", "graph.json", "weights.npz"
@@ -416,6 +420,66 @@ def dump_fusion_map(plan) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ------------------------------------------------------------------ CPU profile (timings.json)
+def profile_steps(compiled, inputs=None, runs=10, warmup=1) -> dict:
+    """Wall-clock time of every fusion step on the CPU: timings.json data
+    (docs/bundle-format.md, appendix A). Works for the numpy and eager
+    backends; a graph planned on the OpenCL device is refused (device timing
+    needs GPU profiling events, not a CPU clock). inputs default to zeros of
+    the declared shapes and dtypes (token id 0 is valid for embedding).
+    Each fused-IR node is timed on its own; a step's ms is the sum of the
+    median over `runs` of the nodes it covers."""
+    from .runtime import _default_dtype, _env, eager_node
+    if compiled.device is not None:
+        raise BundleError("this graph runs on the OpenCL device: CPU timing would not "
+                          "measure it (profile a numpy or eager compile instead)")
+    plan = getattr(compiled, "plan", None) or make_plan(compiled, getattr(compiled, "manifest", None))
+    ir = compiled.ir
+    if inputs is None:
+        inputs = [np.zeros(d["shape"], dtype=d["dtype"]) for d in ir["inputs"]]
+    samples = {n["id"]: [] for n in ir["nodes"]}
+    clock = time.perf_counter
+    with _default_dtype(ir):
+        for r in range(warmup + runs):
+            env = _env(ir, compiled.values, inputs)
+            for node in ir["nodes"]:
+                t0 = clock()
+                env[node["id"]] = (compiled._fused(node, env) if node["op"] == "fused"
+                                   else eager_node(node, env))
+                if r >= warmup:
+                    samples[node["id"]].append(clock() - t0)
+    steps = []
+    for i, s in enumerate(plan["fusion_map"]):
+        ms = sum(float(np.median(samples[c])) for c in s["covers"]) * 1e3
+        steps.append({"step": i, "kind": s["kind"], "name": s["name"],
+                      "members": list(s["members"]), "ms": round(ms, 6)})
+    return {
+        "format": TIMINGS_FORMAT,
+        "timings_version": TIMINGS_VERSION,
+        "bundle": plan["bundle"],
+        "compiler": plan["compiler"],
+        "backend": plan["backend"],
+        "device": "cpu",
+        "clock": "wall",
+        "stat": "median",
+        "runs": runs,
+        "unit": "ms",
+        "total_ms": round(sum(s["ms"] for s in steps), 6),
+        "steps": steps,
+    }
+
+
+def profile_bundle(path, backend="numpy", runs=10, out=None, inputs=None) -> dict:
+    """compile_bundle + profile_steps; writes timings.json next to the plan
+    (default <bundle>/compiled/<backend>/timings.json, or `out`)."""
+    compiled = compile_bundle(path, backend)
+    t = profile_steps(compiled, inputs, runs)
+    out = Path(out) if out else Path(path) / COMPILED_DIR / compiled.backend_name / "timings.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes((json.dumps(t, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+    return t
+
+
 # ------------------------------------------------------------------ nami-lm export
 def export_nami(model_dir, out, batch=1, name=None, overwrite=False) -> dict:
     """A bundle of nami-lm's forward at (batch, max_seq_len) token ids -> logits,
@@ -449,6 +513,9 @@ def main(argv=None):
     f = sub.add_parser("fusion-map", help="compile and print which nodes each kernel runs")
     f.add_argument("bundle"); f.add_argument("--backend", default="numpy")
     f.add_argument("--plan-dir")
+    pr = sub.add_parser("profile", help="CPU time of every fusion step -> timings.json")
+    pr.add_argument("bundle"); pr.add_argument("--backend", default="numpy")
+    pr.add_argument("--runs", type=int, default=10); pr.add_argument("-o", "--out")
     a = ap.parse_args(argv)
     if a.cmd == "export-nami":
         m = export_nami(a.model_dir, a.out, a.batch, a.name, a.overwrite)
@@ -457,6 +524,13 @@ def main(argv=None):
         g = load_bundle(a.bundle)
         print(f"ok: {g.manifest['name']}, {len(g.ir['nodes'])} nodes, "
               f"{len(g.values)} arrays, inputs {g.manifest['inputs']}")
+    elif a.cmd == "profile":
+        t = profile_bundle(a.bundle, a.backend, a.runs, a.out)
+        top = sorted(t["steps"], key=lambda s: -s["ms"])[:10]
+        print(f"# {t['bundle'].get('name')} on {t['backend']} (cpu, median of {t['runs']}): "
+              f"{t['total_ms']:.3f} ms over {len(t['steps'])} steps; slowest:")
+        for s in top:
+            print(f"{s['ms']:9.3f} ms  {s['kind']:<6}  {s['name'] or '-'}  {' + '.join(s['members'])}")
     else:
         compiled = compile_bundle(a.bundle, a.backend, a.plan_dir)
         sys.stdout.write(dump_fusion_map(compiled.plan))
