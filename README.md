@@ -243,3 +243,32 @@ decode 一步 GPU 上只有 0.1–0.4 ms，其他是 70 個 kernel 的排程和 
 
 注意：18809 一次只算一個請求（一張 GPU 圖，用 lock），18808 也是；GPU 被訓練佔滿時 18809 會慢一點，但仍比 CPU 快。
 GPU 不能用時（驅動、別的程式卡住）用 `--backend cpu`，答案和 18808 逐字相同（v0.2：420/420）。
+
+## 可攜模型包（bundle，格式 v1，2026-12-18 Ryan 同意）
+
+規格：[docs/bundle-format.md](docs/bundle-format.md)。一個資料夾，numpy-grad（eager）和這個 compiler 都能跑，不需要原本的 Python 模型：
+
+| 檔案 | 內容 |
+|---|---|
+| `manifest.json` | 格式版本、每個檔案的 sha256、模型名稱、輸入輸出的形狀和 dtype（最後寫，當機寫一半就沒有它） |
+| `graph.json` | **沒融合**的 trace 圖：每個節點都是 numpy-grad 已有的 op |
+| `weights.npz` | 參數和常數，key 就是 graph.json 裡的 id（`blocks.0.mha.Wq.W`、`c2`…） |
+| `compiled/<backend>/` | 只有 compiler 用：融合後的圖、kernel 原始碼、**fusion map**（每個 kernel 跑了哪些原始節點）。是從 bundle 推出來的快取，不是 bundle 的一部分，隨時可以重建 |
+
+```python
+from numpy_grad_compiler import trace, save_bundle, load_bundle, compile_bundle, dump_fusion_map
+save_bundle(trace(model, [ids], params=model), "nami.bundle", name="nami-lm")
+g = load_bundle("nami.bundle")                  # 先對 sha256，再檢查圖和權重；被改過就拒絕
+fast = compile_bundle("nami.bundle", "numpy")   # 順便寫 compiled/numpy/plan.json
+print(dump_fusion_map(fast.plan))
+```
+
+```bash
+python -m numpy_grad_compiler.bundle export-nami <nami-lm runs/best> nami.bundle   # 只讀 runs/best
+python -m numpy_grad_compiler.bundle check nami.bundle
+python -m numpy_grad_compiler.bundle fusion-map nami.bundle --backend numpy
+```
+
+驗證（`tests/test_bundle.py`，只用 CPU）：toy 模型（float32/float64）、nami-lm 形狀、以及 `NAMI_LM_DIR=runs/best`，
+存 → 讀 → 跑的輸出和 eager numpy-grad **位元相同**（eager、NumPy 融合後端、以及測試裡一個只照規格寫的 30 行讀取器）。
+改一個位元組、改圖、少檔案、版本太新、偷加權重、pickle 都會被拒絕。

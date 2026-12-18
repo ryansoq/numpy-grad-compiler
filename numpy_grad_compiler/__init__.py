@@ -12,7 +12,17 @@
 
 from .runtime import compile_graph, run
 from .trace import Graph, trace
-from .bundle import compile_bundle, dump_fusion_map, load_bundle, save_bundle
+
+_BUNDLE = ("compile_bundle", "dump_fusion_map", "load_bundle", "save_bundle")
+
+
+def __getattr__(name):
+    # lazy, so `python -m numpy_grad_compiler.bundle` does not import bundle twice
+    if name in _BUNDLE:
+        from . import bundle
+        return getattr(bundle, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = ["Graph", "compile_bundle", "compile_graph", "dump_fusion_map", "load_bundle",
            "run", "save_bundle", "trace"]
