@@ -474,7 +474,7 @@ function layout(V) {
   for (const n of all) n.y = n.layer * ROW;
   const xs = all.map(n => n.x - n.w / 2), xe = all.map(n => n.x + n.w / 2);
   return { nodes, byId, paths, layers,
-           bbox: { x0: Math.min(...xs, 0), x1: Math.max(...xe, 0), y0: -NODE_H, y1: (nL - 1) * ROW + NODE_H } };
+           bbox: { x0: Math.min(...xs), x1: Math.max(...xe), y0: -NODE_H, y1: (nL - 1) * ROW + NODE_H } };
 }
 
 // ---------------------------------------------------------------- colors
