@@ -68,7 +68,6 @@ ul.list li { padding: 2px 0; border-bottom: 1px solid #ececef; }
 .node text { font-size: 12px; fill: var(--text); pointer-events: none; }
 .node text.sub { font-size: 10.5px; fill: var(--text2); font-family: Consolas, monospace; }
 .node text.op { font-weight: 600; }
-.node text.dark { fill: #fff; }
 .k-op rect.box { fill: #fff; stroke: #55555e; }
 .k-param rect.box { fill: var(--param-bg); stroke: var(--param-bd); rx: 12; }
 .k-const rect.box { fill: var(--const-bg); stroke: var(--const-bd); stroke-dasharray: 4 3; }
@@ -404,8 +403,16 @@ function layout(V) {
   // layers: longest path over op edges; a param/const sits one row above its first consumer
   for (const n of topo) {
     if (isW(n)) continue;
+    // an op that enters an expanded block (an op input from outside it) leaves
+    // its params a row of their own, so block frames do not share rows
+    const grp = n.item && n.item.group;
     let L = 0, hasW = false;
-    for (const p of n.preds) { if (isW(p)) hasW = true; else if (p.topo < n.topo) L = Math.max(L, p.layer + 1); }
+    for (const p of n.preds) if (isW(p)) hasW = true;
+    for (const p of n.preds) {
+      if (isW(p) || p.topo > n.topo) continue;
+      const entering = hasW && grp && !(p.item && p.item.group === grp);
+      L = Math.max(L, p.layer + (entering ? 2 : 1));
+    }
     n.layer = hasW ? Math.max(L, 1) : L;
   }
   for (const n of topo) if (isW(n)) n.layer = n.succs.length ? Math.max(0, Math.min(...n.succs.map(s => s.layer)) - 1) : 0;
@@ -580,7 +587,7 @@ function draw() {
     t1.textContent = a;
     const t2 = el("text", { x: 10, y: 30, class: "sub" }, g);
     t2.textContent = b;
-    if (c && c.dark) { t1.classList.add("dark"); t2.classList.add("dark"); }
+    if (c && c.dark) { t1.style.fill = "#fff"; t2.style.fill = "#e8f0fb"; }
     if (it && it.outIndex !== undefined) {
       el("rect", { x: n.w - 34, y: -8, width: 34, height: 14, rx: 7, fill: "#ec4647" }, g);
       const t = el("text", { x: n.w - 29, y: 3, class: "tag" }, g); t.textContent = "OUT" + (S.graph.outputs.length > 1 ? it.outIndex : "");
@@ -828,10 +835,24 @@ function wire() {
   window.addEventListener("resize", () => S.layout && applyView());
 }
 
+// URL hash: #color=fusion&expand=all|blocks.0,blocks.2&select=t17&q=softmax&weights=0
+function applyHash() {
+  if (!S.model || !location.hash) return;
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get("weights") === "0") { S.showWeights = false; $("#weights").checked = false; }
+  const ex = h.get("expand");
+  if (ex) for (const g of Object.values(S.model.groups)) if (ex === "all" || ex.split(",").includes(g.key)) g.collapsed = false;
+  const c = h.get("color");
+  if (c && $("#color").querySelector(`option[value="${c}"]`) && !$("#color").querySelector(`option[value="${c}"]`).disabled) { S.color = c; $("#color").value = c; }
+  relayout(true);
+  if (h.get("q")) { $("#search").value = h.get("q"); runSearch(); }
+  if (h.get("select")) select(h.get("select"), true);
+}
+
 wire();
 try {
   const data = JSON.parse(document.getElementById("bundle-data").textContent);
-  if (data) setData(data);
+  if (data) { setData(data); applyHash(); }
 } catch (e) {
   document.body.dataset.status = "error: " + e.message;
   console.error(e);
