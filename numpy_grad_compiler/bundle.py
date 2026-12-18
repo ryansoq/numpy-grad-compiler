@@ -163,8 +163,10 @@ def save_bundle(graph: Graph, path, name: str, extra_files=None, overwrite=False
             arrays[d["id"]] = a
 
     if path.exists():
-        if not overwrite and any(path.iterdir()):
+        if any(path.iterdir()) and not overwrite:
             raise BundleError(f"{path} exists and is not empty (overwrite=True to replace)")
+        if any(path.iterdir()) and not (path / MANIFEST).exists():
+            raise BundleError(f"{path} is not empty and not a bundle: refusing to write into it")
         if (path / MANIFEST).exists():
             (path / MANIFEST).unlink()                  # invalid until rewritten
     path.mkdir(parents=True, exist_ok=True)

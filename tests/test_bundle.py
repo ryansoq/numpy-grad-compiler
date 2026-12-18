@@ -195,6 +195,12 @@ class TestRoundTrip(BundleCase):
             save_bundle(g, p, name="again")
         save_bundle(g, p, name="again", overwrite=True)
         self.assertEqual(load_bundle(p).manifest["name"], "again")
+        other = self.dir / "not_a_bundle"
+        other.mkdir()
+        (other / "model_weights.json").write_text("{}")
+        with self.assertRaisesRegex(BundleError, "not a bundle"):
+            save_bundle(g, other, name="x", overwrite=True)
+        self.assertEqual(sorted(os.listdir(other)), ["model_weights.json"])
 
     def test_extra_files_are_hashed(self):
         g, _ = tiny_nami()
