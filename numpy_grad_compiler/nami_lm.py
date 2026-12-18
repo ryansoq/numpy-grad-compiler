@@ -1,8 +1,9 @@
-"""nami-lm inference through the compiler (v0.2): greedy generation on the GPU.
+"""nami-lm inference through the compiler (v0.2, KV cache v0.3): greedy generation on the GPU.
 
-    python -m numpy_grad_compiler.nami_lm chat <model_dir> "Nami是誰？"
+    python -m numpy_grad_compiler.nami_lm chat <model_dir> "Nami是誰？" [--no-kv]
     python -m numpy_grad_compiler.nami_lm exam <model_dir> [--exam2 exam2_items.py]
-           [--backend opencl|cpu] [--batch 8] [--nami <nami-lm repo>] [--out result.json]
+           [--backend opencl|cpu] [--batch 8] [--kv on|off|both] [--prefill auto|on|off]
+           [--nami <nami-lm repo>] [--out result.json]
     python -m numpy_grad_compiler.nami_serve <model_dir> --port 18809
 
 <model_dir> holds nami-lm's model_weights.json + tokenizer_vocab.json (+ the
@@ -34,6 +35,11 @@ Backends:
           sequence's last position before the head, so only (B, 1, vocab)
           logits are computed and read back. B sequences run per call (exam
           mode keeps B slots busy; a finished one is replaced by the next item).
+  opencl + KV cache (v0.3, Chat(kv=True); the CLI default): decode_forward,
+          one token per slot per call against a cache kept on the device;
+          the same logits bits as the full graph (see decode_forward), so
+          the same answers. Prompts are fed a token per call alongside the
+          other slots, or (batch 1) read in one call by a prefill graph.
 """
 
 from __future__ import annotations
@@ -324,6 +330,262 @@ class DeviceLogits:
         return out
 
 
+def decode_forward(model):
+    """One token per sequence against a KV cache (B slots, cache length T):
+
+    forward(ids (B,), pos (B,), write (B,1,1,T), keep (B,1,1,T), mask (B,1,1,T),
+            K0 (B,H,hd,T), V0 (B,H,T,hd), K1, V1, ...) -> [logits (B,V), K0', V0', ...]
+
+    The token at position pos is embedded and each layer's k/v is put into
+    the cache at pos: K' = K * keep + k * write (keep/write one-hot, so every
+    other position keeps its exact bits). K is stored transposed, so q @ K
+    needs no transpose. Attention is MultiHeadAttention's own arithmetic over
+    all T cache positions with the causal mask as an input (True after pos):
+    masked scores become -1e9 as in the full forward, softmax gives them
+    exactly 0, and 0 * v adds nothing. Every GEMM output element sums over K
+    in the same order whatever M is, so a step gives the same bits as row pos
+    of the full (B, T) forward. Activations stay 2-D (B, d) so each weight
+    GEMM runs once with M = B. With T = 1 the head split/merge transposes of
+    MultiHeadAttention only move data, so they are plain reshapes here."""
+
+    def fwd(ids, pos, write, keep, mask, *cache):
+        B = ids.shape[0]
+        # looked up at call time: trace() swaps ng.ops functions while it runs,
+        # and pos is an input here (not a constant like arange(T) in the full graph)
+        x = model.token_emb(ids) + ng.ops.embedding(model.pos_emb, pos)
+        T = keep.shape[-1]
+        keep_v, write_v = keep.reshape(B, 1, T, 1), write.reshape(B, 1, T, 1)
+        new = []
+        for li, b in enumerate(model.blocks):
+            mha = b.mha
+            H, hd, D = mha.n_heads, mha.head_dim, mha.d_model
+            h = b.ln1(x)
+            q = mha.Wq(h).reshape(B, H, 1, hd)
+            k = mha.Wk(h).reshape(B, H, hd, 1)
+            v = mha.Wv(h).reshape(B, H, 1, hd)
+            K = cache[2 * li] * keep + k * write
+            V = cache[2 * li + 1] * keep_v + v * write_v
+            scores = (q @ K) * (1.0 / np.sqrt(hd))
+            scores = scores.masked_fill(mask, -1e9)
+            attn = scores.softmax(axis=-1)
+            out = (attn @ V).reshape(B, D)
+            x = x + mha.Wo(out)
+            x = x + b.ff(b.ln2(x))
+            new += [K, V]
+        x = model.head(x)
+        return [x @ model.token_emb.weight.transpose(1, 0)] + new
+    return fwd
+
+
+def prefill_forward(model):
+    """selected_forward() that also returns each layer's cache rows:
+    forward(ids (P,T), sel (P,1,T)) -> [logits (P,1,V), K0 (P,H,hd,T), V0 (P,H,T,hd), ...].
+    MultiHeadAttention.forward written out with the same ops in the same order
+    (so the logits are the full forward's bits) to get at k^T and v."""
+
+    def fwd(ids, sel):
+        B, T = ids.shape
+        x = model.token_emb(ids) + ng.ops.embedding(model.pos_emb, np.arange(T, dtype=np.int64))
+        new = []
+        for b in model.blocks:
+            mha = b.mha
+            H, hd, D = mha.n_heads, mha.head_dim, mha.d_model
+            h = b.ln1(x)
+
+            def split_heads(t):
+                return t.reshape(B, T, H, hd).transpose(0, 2, 1, 3)
+            q = split_heads(mha.Wq(h))
+            k = split_heads(mha.Wk(h))
+            v = split_heads(mha.Wv(h))
+            kT = k.transpose(0, 1, 3, 2)
+            scores = (q @ kT) * (1.0 / np.sqrt(hd))
+            scores = scores.masked_fill(np.triu(np.ones((T, T), dtype=bool), k=1), -1e9)
+            attn = scores.softmax(axis=-1)
+            out = (attn @ v).transpose(0, 2, 1, 3).reshape(B, T, D)
+            x = x + mha.Wo(out)
+            x = x + b.ff(b.ln2(x))
+            new += [kT, v]
+        x = sel @ x
+        x = model.head(x)
+        return [x @ model.token_emb.weight.transpose(1, 0)] + new
+    return fwd
+
+
+class KVCache:
+    """decode_forward compiled once for B slots. On the device the cache is
+    state: each layer's K', V' are computed in place of the K, V inputs
+    (DeviceGraph inplace), are never read back, and the inputs are not
+    uploaded again. Without a device (numpy/eager) it is kept on the host.
+
+    __call__(tokens, positions): one entry per slot (None = idle slot); feeds
+    each busy slot's token at its position and returns the (B, V) logits."""
+
+    def __init__(self, model, cfg, batch=8, backend="opencl", prefill=False):
+        from . import compile_graph, trace
+        B, T = batch, cfg["max_seq_len"]
+        H = cfg["num_heads"]
+        hd = cfg["d_model"] // H
+        self.batch, self.T, self.L = B, T, cfg["num_layers"]
+        self.cache = []
+        for _ in range(self.L):
+            self.cache += [np.zeros((B, H, hd, T), np.float32), np.zeros((B, H, T, hd), np.float32)]
+        prev = ng.set_default_dtype(np.float32)
+        try:
+            ex = [np.zeros(B, np.int64), np.zeros(B, np.int64),
+                  ng.Tensor(np.zeros((B, 1, 1, T), np.float32)),
+                  ng.Tensor(np.ones((B, 1, 1, T), np.float32)),
+                  np.zeros((B, 1, 1, T), bool)] + [ng.Tensor(c) for c in self.cache]
+            g = trace(decode_forward(model), ex, params=model)
+        finally:
+            ng.set_default_dtype(prev)
+        self.graph = g
+        state = [(1 + j, 5 + j) for j in range(2 * self.L)]     # K0' -> K0, V0' -> V0, ...
+        self.compiled = compile_graph(g, backend=backend, inplace=state)
+        self.dev = self.compiled.device
+        self.name = f"{backend} kv"
+        if backend == "opencl":
+            if self.dev is None:
+                raise RuntimeError("the decode graph could not be planned on the OpenCL device")
+            if self.dev.n_host:
+                raise RuntimeError(f"{self.dev.n_host} node(s) would run on the host")
+            self.name = f"opencl kv ({self.compiled.backend.device.name.strip()})"
+        self.fresh = True                      # the device cache has not been uploaded yet
+        self.pre = self._build_prefill(model, backend) if prefill else None
+        if self.pre is not None:
+            self.name += " + prefill"
+
+    def _build_prefill(self, model, backend):
+        """prefill_forward at P = 1, on the decode graph's own OpenCL context
+        (so its cache rows can be copied into the decode cache on the device)."""
+        from . import compile_graph, trace
+        from .device import DeviceGraph
+        from .fuse import fuse
+        from .validate import validate
+        T = self.T
+        prev = ng.set_default_dtype(np.float32)
+        try:
+            sel = np.zeros((1, 1, T), np.float32)
+            sel[0, 0, -1] = 1
+            g = trace(prefill_forward(model), [np.zeros((1, T), np.int64), ng.Tensor(sel)],
+                      params=model)
+        finally:
+            ng.set_default_dtype(prev)
+        if self.dev is None:
+            return compile_graph(g, backend=backend)
+        validate(g.ir)
+        ir = fuse(g.ir)
+        validate(ir)
+        dg = DeviceGraph(self.compiled.backend, ir, g.values)
+        if dg.n_host:
+            raise RuntimeError(f"{dg.n_host} prefill node(s) would run on the host")
+        return dg
+
+    def prefill(self, slot, prompt):
+        """Put the whole prompt into slot's cache rows with one full forward;
+        returns the logits row at the prompt's last position."""
+        T = self.T
+        ids = np.zeros((1, T), np.int64)
+        ids[0, :len(prompt)] = prompt
+        sel = np.zeros((1, 1, T), np.float32)
+        sel[0, 0, len(prompt) - 1] = 1
+        if self.dev is None:
+            outs = self.pre(ids, sel)
+            for j, c in enumerate(outs[1:]):
+                self.cache[j][slot] = c[0]
+            return np.asarray(outs[0][0, 0], np.float32)
+        cl, q = self.dev.cl, self.dev.queue
+        bufs = [self.dev.dev[d["id"]] for d in self.dev.ir["inputs"][5:]]
+        if self.fresh:                         # the cache buffers' first (zero) contents
+            for b, c in zip(bufs, self.cache):
+                cl.enqueue_copy(q, b, c)
+            self.fresh = False
+        (logits,) = self.pre.step([ids, sel], read=[0])
+        for j, dst in enumerate(bufs):
+            src = self.pre.buf(self.pre.ir["outputs"][1 + j])
+            n = src.size                       # one slot's rows: the whole P = 1 output
+            cl.enqueue_copy(q, dst, src, byte_count=n, dst_offset=slot * n)
+        return logits[0, 0]
+
+    def __call__(self, tokens, positions):
+        B, T = self.batch, self.T
+        ids = np.zeros(B, np.int64)
+        pos = np.zeros(B, np.int64)
+        write = np.zeros((B, 1, 1, T), np.float32)
+        mask = np.zeros((B, 1, 1, T), bool)
+        for r, (t, p) in enumerate(zip(tokens, positions)):
+            if t is None:                      # idle: a harmless step at position 0
+                t, p = 0, 0
+            ids[r], pos[r] = t, p
+            write[r, 0, 0, p] = 1
+            mask[r, 0, 0, p + 1:] = True
+        keep = 1 - write
+        if self.dev is not None:
+            cache = self.cache if self.fresh else [None] * len(self.cache)
+            self.fresh = False
+            (logits,) = self.dev.step([ids, pos, write, keep, mask] + cache, read=[0])
+        else:
+            outs = self.compiled(ids, pos, write, keep, mask, *self.cache)
+            logits, self.cache = outs[0], [np.asarray(c, np.float32) for c in outs[1:]]
+        return logits
+
+
+def generate_kv(kv, prompts, max_seq_len, eos_id, settings=None, on_step=None):
+    """generate_many() with a KV cache: each call feeds every busy slot one
+    token (a prompt token while the slot is still reading its prompt, then the
+    token it generated last), so slot r's cache row holds positions
+    0..fed-1. The logits row is used once the whole prompt is in. Same
+    results as generate_many: the row at the last position is the same."""
+    s = settings or gen_settings()
+    results = [None] * len(prompts)
+    todo = list(range(len(prompts)))[::-1]
+    slots = [None] * kv.batch                    # [index, ids, n_prompt, steps, fed]
+
+    def done(slot):
+        idx, ids, n_prompt, steps, _ = slot
+        if steps >= s["max_new"] or len(ids) >= max_seq_len:
+            return True
+        return (eos_id is not None and steps > 0 and ids[-1] == eos_id
+                and len(ids) - n_prompt >= s["min_answer"])
+
+    while todo or any(slots):
+        for r in range(kv.batch):
+            while slots[r] is None and todo:
+                i = todo.pop()
+                slot = [i, list(prompts[i]), len(prompts[i]), 0, 0]
+                if done(slot) or not slot[1]:
+                    results[i] = slot[1]
+                    continue
+                if kv.pre is not None:           # whole prompt in one call
+                    row = kv.prefill(r, slot[1])
+                    slot[4] = len(slot[1])
+                    slot[1].append(pick_next(np.array(row, np.float32), slot[1], slot[2], s))
+                    slot[3] += 1
+                    if on_step:
+                        on_step()
+                    if done(slot):
+                        results[i] = slot[1]
+                        continue
+                slots[r] = slot
+        if not any(slots):
+            continue
+        rows = kv([sl[1][sl[4]] if sl else None for sl in slots],
+                  [sl[4] if sl else 0 for sl in slots])
+        for r, sl in enumerate(slots):
+            if sl is None:
+                continue
+            sl[4] += 1
+            if sl[4] < len(sl[1]):
+                continue                         # still reading the prompt
+            sl[1].append(pick_next(np.array(rows[r], np.float32), sl[1], sl[2], s))
+            sl[3] += 1
+            if done(sl):
+                results[sl[0]] = sl[1]
+                slots[r] = None
+        if on_step:
+            on_step()
+    return results
+
+
 def make_logits(model, cfg, backend, batch):
     if backend == "cpu":
         return CpuLogits(model, cfg, batch)
@@ -373,13 +635,18 @@ def generate_many(logits_fn, prompts, max_seq_len, eos_id, settings=None, on_ste
 class Chat:
     """web_chat.chat() over a logits backend."""
 
-    def __init__(self, model_dir, backend="opencl", batch=1):
+    def __init__(self, model_dir, backend="opencl", batch=1, kv=False, prefill=None):
         t0 = time.perf_counter()
         self.model, self.tok, self.cfg = load_checkpoint(model_dir)
         self.known = known_questions(model_dir)
         self.t_load = time.perf_counter() - t0
         t0 = time.perf_counter()
-        self.logits = make_logits(self.model, self.cfg, backend, batch)
+        self.kv = kv and backend != "cpu"
+        if self.kv:
+            self.logits = KVCache(self.model, self.cfg, batch, backend,
+                                  prefill=batch == 1 if prefill is None else prefill)
+        else:
+            self.logits = make_logits(self.model, self.cfg, backend, batch)
         self.t_compile = time.perf_counter() - t0
         self.eos_id = self.tok.token2id.get(EOS)
         self.max_seq_len = self.cfg["max_seq_len"]
@@ -393,8 +660,18 @@ class Chat:
     def answers(self, questions, on_step=None):
         prompts = [self.prompt_ids(q) for q in questions]
         live = [i for i, p in enumerate(prompts) if p]
-        gens = generate_many(self.logits, [prompts[i] for i in live], self.max_seq_len,
-                             self.eos_id, on_step=on_step)
+        gen = generate_kv if self.kv else generate_many
+        calls = [0]
+
+        def step():
+            calls[0] += 1
+            if on_step:
+                on_step()
+        gens = gen(self.logits, [prompts[i] for i in live], self.max_seq_len,
+                   self.eos_id, on_step=step)
+        self.last_ids = {i: g for i, g in zip(live, gens)}
+        self.last_stats = dict(calls=calls[0], prompt_tokens=sum(len(prompts[i]) for i in live),
+                               new_tokens=sum(len(g) - len(prompts[i]) for i, g in zip(live, gens)))
         out = [NO_WORDS] * len(questions)
         for i, g in zip(live, gens):
             raw = self.tok.decode(g[len(prompts[i]):]).replace(EOS, "")
@@ -518,24 +795,48 @@ def run_nami_exam(nami_repo, model_dir):
     return json.loads(line.split("=", 1)[1]), wall
 
 
-def exam_main(a):
-    items = exam2_items(a.exam2 or find_exam2(a.model_dir))
-    guard = TempGuard(a.temps)
+def _one_exam(a, items, guard, kv):
     t0 = time.perf_counter()
-    chat = Chat(a.model_dir, a.backend, a.batch)
+    chat = Chat(a.model_dir, a.backend, a.batch, kv=kv,
+                prefill=None if a.prefill == "auto" else a.prefill == "on")
     t_ready = time.perf_counter() - t0
     print(f"backend {chat.logits.name}, batch {a.batch}: load {chat.t_load:.1f} s, "
           f"compile {chat.t_compile:.1f} s, {len(items)} items", flush=True)
     t1 = time.perf_counter()
     answers = chat.answers([q for q, _, _ in items], on_step=guard)
     t_gen = time.perf_counter() - t1
+    st = chat.last_stats
     res = score_v2(items, answers)
     kinds = ", ".join(f"{k} {x}/{y}" for k, (x, y) in res["by_kind"].items())
     print(f"Exam v2 ({chat.logits.name}): {res['exam2_total']}/{res['exam2_all']} ({kinds})")
-    print(f"time: generate {t_gen:.2f} s, whole exam incl. load+compile {t_ready + t_gen:.2f} s")
-    res.update(backend=chat.logits.name, batch=a.batch, t_load=chat.t_load,
+    print(f"time: generate {t_gen:.2f} s, whole exam incl. load+compile {t_ready + t_gen:.2f} s; "
+          f"{st['calls']} calls ({1e3 * t_gen / max(st['calls'], 1):.2f} ms each), "
+          f"{st['new_tokens']} new tokens ({1e3 * t_gen / max(st['new_tokens'], 1):.2f} ms/token)")
+    res.update(backend=chat.logits.name, batch=a.batch, kv=chat.kv, t_load=chat.t_load,
                t_compile=chat.t_compile, t_generate=t_gen, t_total=t_ready + t_gen,
-               temps_peak=guard.peak)
+               ms_per_call=1e3 * t_gen / max(st["calls"], 1),
+               ms_per_token=1e3 * t_gen / max(st["new_tokens"], 1), **st)
+    return res, chat.last_ids
+
+
+def exam_main(a):
+    items = exam2_items(a.exam2 or find_exam2(a.model_dir))
+    guard = TempGuard(a.temps)
+    if a.kv == "both":
+        res, ids = _one_exam(a, items, guard, kv=False)
+        res_kv, ids_kv = _one_exam(a, items, guard, kv=True)
+        same = sum(res["answers"][q] == res_kv["answers"][q] for q in res["answers"])
+        print(f"KV cache vs no cache: same answer on {same}/{len(items)} items, "
+              f"same token ids on {sum(ids[i] == ids_kv.get(i) for i in ids)}/{len(ids)}; "
+              f"generate {res['t_generate']:.2f} s -> {res_kv['t_generate']:.2f} s, "
+              f"{res['ms_per_token']:.2f} -> {res_kv['ms_per_token']:.2f} ms/token")
+        res["kv_run"] = {k: v for k, v in res_kv.items() if k != "answers"}
+        res["kv_run"].update(same_answers=same,
+                             diff={q: [res["answers"][q], res_kv["answers"][q]]
+                                   for q in res["answers"] if res["answers"][q] != res_kv["answers"][q]})
+    else:
+        res, _ = _one_exam(a, items, guard, kv=a.kv == "on")
+    res["temps_peak"] = guard.peak
     if a.nami:
         ref, wall = run_nami_exam(a.nami, a.model_dir)
         same = [q for q in res["answers"] if res["answers"][q] == ref["answers"].get(q)]
@@ -566,15 +867,20 @@ def main(argv=None):
         p.add_argument("--batch", type=int, default=8 if name == "exam" else 1)
         if name == "chat":
             p.add_argument("question", nargs="+")
+            p.add_argument("--no-kv", action="store_true", help="recompute the whole prefix each step")
         else:
             p.add_argument("--exam2", help="nami-lm's exam2_items.py (default: found above model_dir)")
             p.add_argument("--nami", help="nami-lm repo: also run its exam.py --v2 and compare")
             p.add_argument("--temps", help="temps.csv to watch (stop at >= 95 C)")
             p.add_argument("--out", help="write the result JSON here")
+            p.add_argument("--kv", default="on", choices=["on", "off", "both"],
+                           help="KV cache (both: run without, then with, and compare)")
+            p.add_argument("--prefill", default="auto", choices=["auto", "on", "off"],
+                           help="KV: read each prompt with one full forward (auto: when batch is 1)")
     a = ap.parse_args(argv)
     if a.cmd == "exam":
         return exam_main(a)
-    chat = Chat(a.model_dir, a.backend, max(a.batch, 1))
+    chat = Chat(a.model_dir, a.backend, max(a.batch, 1), kv=not a.no_kv)
     for q, ans in zip(a.question, chat.answers(a.question)):
         print(f"{q} -> {ans}")
     return 0

@@ -23,6 +23,10 @@ Nodes and their kernels (one work-item per output element unless noted):
   anything else                   on the host: read inputs back, run numpy-grad's
                                   op, upload the result (counted in `n_host`)
 
+State (v0.3, for a KV cache): `inplace` lets an elementwise output be written
+over one of the graph's input buffers, and step() can leave inputs on the
+device (None) and read back only some outputs.
+
 Params are read once at build: if you change a param's values, build again.
 float32 only, like numpy-grad's own CL kernels.
 """
@@ -248,16 +252,49 @@ class DeviceGraph:
     back and uses NumPy (what step 1 of v0.1 measured). epilogue=True runs
     the elementwise chain after a matmul inside the GEMM."""
 
-    def __init__(self, backend, ir, values, matmul="gemm", epilogue=True, acc="float"):
+    def __init__(self, backend, ir, values, matmul="gemm", epilogue=True, acc="float",
+                 inplace=()):
         from .runtime import _default_dtype
         self._dtype = lambda: _default_dtype(ir)      # host work runs in the graph's dtype
         with self._dtype():
             self.acc = acc
+            self.inplace = self._check_inplace(ir, inplace)
             self._build(backend, ir, values, matmul, epilogue)
+
+    @staticmethod
+    def _check_inplace(ir, pairs):
+        """{output node id: input id} for (output index, input index) pairs.
+
+        The output's kernel writes into the input's buffer (state that is
+        updated every call, e.g. a KV cache). Safe only if that node is the
+        input's single consumer, is elementwise, and has the input's exact
+        shape: each work-item then reads input[gid] before writing out[gid]."""
+        out = {}
+        uses = _use_counts(ir)
+        by_id = {n["id"]: n for n in ir["nodes"]}
+        for o, i in pairs:
+            oid, inp = ir["outputs"][o], ir["inputs"][i]
+            node = by_id.get(oid)
+            if (node is None or (node["op"] != "fused" and node["op"] not in ELEMENTWISE)
+                    or list(node["shape"]) != list(inp["shape"]) or inp["dtype"] != "float32"
+                    or uses.get(inp["id"], 0) != 1 or inp["id"] not in node["in"]):
+                raise ValueError(f"output {oid} cannot be computed in place of input {inp['id']}")
+            out[oid] = inp["id"]
+        return out
 
     def __call__(self, *inputs):
         with self._dtype():
             return self._run(inputs)
+
+    def step(self, inputs, read=None):
+        """One call that keeps state on the device (used for the KV cache).
+
+        inputs   one per graph input; None leaves that input's device buffer
+                 as it is (not uploaded again). With `inplace` at build, an
+                 input buffer holds the new state after each call.
+        read     output indices to read back (default: all); returns those."""
+        with self._dtype():
+            return self._run(inputs, read=read)
 
     def profile(self, *inputs):
         """[(kernel name, ms on the device)] for one call. Needs a queue made
@@ -345,6 +382,10 @@ class DeviceGraph:
         return self.dev[i]
 
     def _new(self, i, nbytes_per=4):
+        if i in self.inplace:                 # state: write over the input's buffer
+            self.dev[i] = self.dev[self.inplace[i]]
+            self.produced.add(i)
+            return
         n = max(1, math.prod(self.shapes[i]))
         self.dev[i] = self.cl.Buffer(self.ctx, self.cl.mem_flags.READ_WRITE, n * nbytes_per)
         self.produced.add(i)
@@ -436,9 +477,11 @@ class DeviceGraph:
         self.cl.enqueue_copy(self.queue, arr, self.dev[i])
         return arr
 
-    def _run(self, inputs, events=None):
+    def _run(self, inputs, events=None, read=None):
         cl, q = self.cl, self.queue
         for d, x in zip(self.ir["inputs"], inputs):
+            if x is None:                                 # keep what the device has
+                continue
             x = np.asarray(getattr(x, "data", x))
             if list(x.shape) != d["shape"]:
                 raise ValueError(f"input {d['id']}: shape {list(x.shape)}, "
@@ -464,7 +507,8 @@ class DeviceGraph:
                 out = np.ascontiguousarray(self._eager_node(node, local), np.float32)
                 cl.enqueue_copy(q, self.dev[node["id"]], out)
         outs = []
-        for o in self.ir["outputs"]:
+        for k in (range(len(self.ir["outputs"])) if read is None else read):
+            o = self.ir["outputs"][k]
             outs.append(np.empty(self.shapes[o], np.float32))
             cl.enqueue_copy(q, outs[-1], self.buf(o))     # blocking: waits for the kernels
         return outs

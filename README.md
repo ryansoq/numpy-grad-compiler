@@ -107,7 +107,7 @@ WordTokenizer、`web_chat.chat` 的流程（`_normalize` → `_pick_prompt` → 
 `generate(max_new=40, temperature=0.05, rep penalty 1.6 / 最近 12 個, EOS ∎)` → `_trim_answer`）、
 `privacy.row_is_private`、exam v2 的計分（`hit_v2`）、server 的前處理（只看最後一則 user 訊息、去掉 Orca/OpenCode 的包裝、
 只留本人的那一行、最多最後 48 個字）。題目從 `exam2_items.py` 用 `ast` 讀字面值，不執行那個檔案。
-server 沒有抄 nami-lm 的 Orca 回信 tool call 和 MEMORY tidy-up；有 tools 的請求也只回文字。
+（v0.2 的 server 沒有抄 Orca 回信 tool call 和 MEMORY tidy-up；v0.3 補上了，見下面。）
 
 nami-lm 的 `generate()` 除以 temperature、softmax、取 argmax，其實就是 greedy（沒用到亂數）。這裡在 host 上對
 logits 那一列做一模一樣的運算，所以兩條路只差在 logits。
@@ -116,7 +116,7 @@ logits 那一列做一模一樣的運算，所以兩條路只差在 logits。
 - `cpu`：numpy-grad eager，一次一句、剛好那個長度，和 nami-lm 同樣的 op 同樣的順序（參考答案）。
 - `opencl`：v0.1 的 DeviceGraph。只 trace 一張 `(B, 64)` 的圖：句子補 0 到 64（causal attention，後面補的不會影響前面），
   再用 one-hot `sel (B, 1, 64)` 在 head 之前挑出每句最後一個位置，所以只算、只讀回 `(B, 1, vocab)` 的 logits。
-  每次呼叫跑 B 句；考試時 B 個位子一直有人，一句結束就換下一題。每一步都重算整句（還沒有 KV cache）。
+  每次呼叫跑 B 句；考試時 B 個位子一直有人，一句結束就換下一題。每一步都重算整句（v0.3 加了 KV cache，見下面）。
 
 ### 數字（2026-12-18，同一台機器，GPU 和另一個 worker 共用，nami-lm runs/best = e7a-twostage-s42）
 
@@ -148,3 +148,98 @@ server（18809，GPU）和 nami-lm 自己的 18808 答案逐字相同，每個�
 
 測試：`tests/test_nami_lm.py`（用小的隨機 checkpoint，只用 CPU；`NGC_TEST_OPENCL=1` 加跑 GPU；
 `NAMI_LM_DIR=<runs/best>` 加跑真的 checkpoint）。
+
+## v0.3：KV cache，以及 18809 可以取代 18808
+
+### 1. 和 nami-lm 的 openai_server.py 行為一樣
+
+`nami_serve.py` 現在照抄（不 import）nami-lm `openai_server.py` 的：
+- **Orca 回信 scaffold**（`NAMI_MAIL_REPLY=0` 關掉）：請求有 shell tool（bash 等），而且**最後一則** user 訊息是有
+  `[Reply: orca orchestration reply --id msg_… [--from …] --body` 的 Orca 信，就回**一個** tool call，內容剛好是
+  `orca orchestration reply --id <id> [--from <id>] --body '<答案>'`；那個 tool 的結果回來後，回一般文字。
+  一樣的安全字元檢查（`msg_[0-9a-f]+`、`--from` 只收 `[A-Za-z0-9_:.\-]`）、一樣的單引號跳脫、去控制字元、最多 400 字；
+  不會送出別的指令。
+- **MEMORY tidy-up**：回 `MEMORY.md unchanged`。
+- 一樣的回應格式（`tool_calls`、`finish_reason`、stream 的 chunk）。
+
+測試：`tests/test_nami_serve.py`（nami-lm `tests/test_mail_reply.py` 的案例，用假模型，只用 CPU）；
+`tests/test_nami_serve_parity.py`（`NAMI_LM_REPO=<nami-lm>`）：用 nami-lm 自己的 venv 另起一個 process 跑它的
+`openai_server.py`（小的隨機 checkpoint 在暫存資料夾、`NAMI_DEVICE=cpu`、不寫 .pyc、feedback log 在暫存資料夾），
+16 種請求 × scaffold 開/關，送一模一樣的 JSON 給兩邊，id 和時間以外逐字比對（`NGC_TEST_OPENCL=1` 時也比 GPU KV 路徑）。全部一樣。
+`benchmarks/compare_servers.py` 對兩個正在跑的 server 做同樣的比較（切換前檢查用）。
+
+和 18808 實際比（2026-12-18 11:18，runs/best = e7a-twostage-s42，18809 用 GPU + KV cache）：22 個請求 21 個逐字相同，
+唯一不同是 v0.2 就知道的 `妳喜歡大海嗎？`（第 7 個 token 兩個 logits 只差 6e-6，GPU 加總順序翻過來，兩個答案都算對；
+和 KV cache 無關，不用 cache 的 GPU 路徑也一樣）。每個請求 18808 約 75–210 ms，18809 約 20–90 ms。
+
+### 2. KV cache（`nami_lm.py` 的 `decode_forward` / `KVCache` / `generate_kv`）
+
+一張 decode 圖：每次呼叫每個位子餵一個 token，K/V cache 留在 GPU 上。
+- `K' = K * keep + k * write`（keep/write 是 one-hot），其他位置的 bits 完全不動；這個節點用 `DeviceGraph` 新的
+  `inplace` 直接寫回 cache 的 input buffer（只有「這個 input 唯一的使用者、逐元素、形狀一樣」才允許），cache 不讀回、不再上傳。
+- attention 用 MultiHeadAttention 一樣的運算，對全部 64 個位置算，causal mask 當 input：遮住的變 -1e9、softmax 後剛好 0、
+  `0 * v` 不加任何東西。GEMM 每個輸出元素沿 K 的加總順序和 M 無關（`FP_CONTRACT OFF`），所以**每一步的 logits 和不用 cache
+  的整句 forward 逐 bit 相同**（測試：`test_opencl_kv_cache_is_bitwise_the_full_graph`）。
+- K 存成轉置的 `(B,H,hd,T)`，`q @ K` 不用轉置；T=1 時拆/合 head 只是 reshape；中間都是 2-D `(B, d)`，
+  所以 5715 寬的 logits GEMM 是一次 M=B，而不是 B 次 M=1。
+- prompt：考試（B>1）時 prompt 的 token 也一個一個餵，和別的位子共用同一次呼叫；B=1（server）時用一張 P=1 的
+  prefill 圖（同一個 OpenCL context）一次讀完 prompt，再在 GPU 上把 K/V 複製進 cache（`--prefill auto|on|off`）。
+
+```bash
+python -m numpy_grad_compiler.nami_lm exam <model_dir> --batch 8 --kv both --temps D:/Nami/logs/temps.csv   # 不用/用 cache 各考一次並比對
+python -m numpy_grad_compiler.nami_lm chat <model_dir> "Nami是誰？" [--no-kv]
+python -m numpy_grad_compiler.nami_serve <model_dir> [--no-kv]
+```
+
+exam v2（420 題，runs/best 的複本，2026-12-18 11:08–11:21；**GPU 同時有另一個 worker 在訓練**（負載 30–90%），所以時間會跳）：
+
+| | 分數 | 和不用 cache 同答案 / 同 token ids | 生成時間 | 每個新 token | 整個考試（含載入、編譯） |
+|---|---|---|---|---|---|
+| B=8，不用 cache | 114/420 | — | 3.73–5.37 s | 0.54–0.78 ms | 5.9–7.6 s |
+| **B=8，KV cache** | 114/420 | **420/420 / 420/420** | **2.78–3.38 s** | **0.41–0.49 ms** | **3.8–4.4 s** |
+| B=1，不用 cache | 114/420 | — | 14.7–19.4 s | 2.13–2.83 ms | 16.8–21.6 s |
+| **B=1，KV cache + prefill** | 114/420 | **420/420 / 420/420** | **13.0–14.8 s** | **1.89–2.16 ms** | **14.7–19.5 s** |
+
+（6864 個新 token。B=8 用 cache 要 1290 次呼叫，不用是 863 次，因為 prompt 也要一個一個餵；每次便宜很多。
+B=8 每次讀 prompt 都用 prefill 圖反而比較慢（4.73 s），所以考試預設不用。整個考試時間有一部分是第一次編譯 kernel，約 1–7 s。）
+
+單次呼叫（臨時的小程式，每種 200 次取平均，重複 3 次，同樣有訓練在跑）：
+
+| | B=1 | B=8 |
+|---|---|---|
+| 整句圖（v0.2，74 個 kernel） | 2.1–3.9 ms | 3.4–6.3 ms |
+| decode 一步（70 個 kernel） | 1.07–1.18 ms | 1.29–1.50 ms |
+| prefill（P=1） | 1.56–1.59 ms | — |
+
+decode 一步 GPU 上只有 0.1–0.4 ms，其他是 70 個 kernel 的排程和 Python。exam 裡每個 token 比這多的部分是 Python 的排程、
+`pick_next`（約 0.05 ms）和 prefill。要再快就要減少 kernel 數（例如 Wq/Wk/Wv 合成一個 GEMM）。
+
+測試：`tests/test_nami_lm.py` 加了 KV 的測試（numpy 後端 CPU 上跑；`NGC_TEST_OPENCL=1` 逐 bit 比 GPU；
+`NAMI_LM_DIR` 真的 checkpoint）。
+
+### 3. 用 18809 取代 18808（Ryan 決定要不要換；這裡只寫怎麼做）
+
+現在：nami-lm 的 bot 用 `C:\Users\ryan\AppData\Local\opencode-dl\nami-opencode.cmd`，它設
+`OPENCODE_CONFIG=%~dp0nami-lm.opencode.json` 再跑 `bin\opencode.exe`；那個 json 的 provider `nami-lm` 是
+`"baseURL": "http://127.0.0.1:18808/v1"`（nami-lm 的 `openai_server.py`）。換的方法是**兩個 server 都開著，只改 baseURL**，
+所以 18808 一直在，退回只要改回來。18809 不肯開在 18808 上（`nami_serve` 拒絕這個 port），兩個不會互搶。
+
+1. 開 18809（GPU，KV cache 預設開）。需要一個有 numpy + pyopencl 的 python（例如 nami-lm 的 venv 的 python；
+   只是借用直譯器，nami-lm 不會 import 這個 repo）和 numpy-grad：
+   ```bat
+   cd /d <numpy-grad-compiler>
+   set NUMPY_GRAD_PATH=D:\numpy-grad
+   C:\Users\ryan\orca\workspaces\nami-lm\albatross\.venv\Scripts\python.exe -m numpy_grad_compiler.nami_serve ^
+       C:\Users\ryan\orca\workspaces\nami-lm\albatross\runs\best
+   ```
+   預設 `127.0.0.1:18809`；`--no-kv` 不用 cache、`--backend cpu` 不用 GPU、`NAMI_MAIL_REPLY=0` 關回信 scaffold（和 18808 一樣）。
+   權重只在啟動時讀一次（只讀）：nightly 換了 runs/best 之後要重開 18809（18808 也是第一次請求時讀一次）。
+2. 檢查：`curl http://127.0.0.1:18809/health`，再 `python benchmarks/compare_servers.py`（對 18808 和 18809 送同樣的 22 個請求，
+   只會拿到文字或 tool call，不會執行任何東西）。預期除了 `妳喜歡大海嗎？`（見上面）全部 SAME。
+3. 換：把 `C:\Users\ryan\AppData\Local\opencode-dl\nami-lm.opencode.json` 裡的
+   `"baseURL": "http://127.0.0.1:18808/v1"` 改成 `"baseURL": "http://127.0.0.1:18809/v1"`，然後重開 bot 的 OpenCode
+   （`nami-opencode.cmd` 本身不用改）。model 名字一樣是 `nami-lm`。
+4. **退回**：把 baseURL 改回 `18808`、重開 bot 的 OpenCode。18808 沒關，所以馬上就好；不要 18809 了就把它的視窗關掉。
+
+注意：18809 一次只算一個請求（一張 GPU 圖，用 lock），18808 也是；GPU 被訓練佔滿時 18809 會慢一點，但仍比 CPU 快。
+GPU 不能用時（驅動、別的程式卡住）用 `--backend cpu`，答案和 18808 逐字相同（v0.2：420/420）。

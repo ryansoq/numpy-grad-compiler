@@ -185,7 +185,7 @@ def make_backend(name):
 class Compiled:
     """A validated, fused graph you can call like the original function."""
 
-    def __init__(self, graph, backend=None):
+    def __init__(self, graph, backend=None, inplace=()):
         validate(graph.ir)
         name = backend or os.environ.get("NGC_BACKEND", "auto")
         self.backend = make_backend(name)
@@ -198,7 +198,8 @@ class Compiled:
             try:
                 from .device import DeviceGraph
                 self.device = DeviceGraph(self.backend, self.ir, self.values,
-                                          acc=os.environ.get("NGC_GEMM_ACC", "float"))
+                                          acc=os.environ.get("NGC_GEMM_ACC", "float"),
+                                          inplace=inplace)
             except Exception as e:
                 warnings.warn(f"could not plan the graph on the device ({e!r}); "
                               "running node by node")
@@ -239,5 +240,7 @@ class Compiled:
             return [env[o] for o in self.ir["outputs"]]
 
 
-def compile_graph(graph, backend=None) -> Compiled:
-    return Compiled(graph, backend)
+def compile_graph(graph, backend=None, inplace=()) -> Compiled:
+    """inplace: (output index, input index) pairs whose output overwrites the
+    input's device buffer (see DeviceGraph); ignored off the device."""
+    return Compiled(graph, backend, inplace)

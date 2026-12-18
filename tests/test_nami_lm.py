@@ -1,4 +1,5 @@
-"""v0.2: nami-lm inference through the compiler (nami_lm.py, nami_serve.py).
+"""v0.2/v0.3: nami-lm inference through the compiler (nami_lm.py, nami_serve.py),
+with and without the KV cache.
 
 CPU only by default, on a tiny random checkpoint written in nami-lm's JSON
 format. NGC_TEST_OPENCL=1 also runs the device graph. NAMI_LM_DIR=<runs/best>
@@ -212,6 +213,65 @@ class TestGeneration(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    SEQ = [4, 6, 7, 1, 10, 11, 5, 9, 12, 3, 2, 8]
+
+    def kv_rows(self, kv, prefill_len=0):
+        """Logits rows of SEQ's prefixes from a KV cache in slot 1 of 3, with
+        the other slots busy/idle; the first prefill_len tokens in one call."""
+        rows = []
+        if prefill_len:
+            rows.append(kv.prefill(1, self.SEQ[:prefill_len]))
+        for p in range(prefill_len, len(self.SEQ)):
+            rows.append(kv([None, self.SEQ[p], 2], [0, p, p])[1])
+        return rows
+
+    def test_kv_cache_matches_full_forward(self):
+        """numpy backend (BLAS sums differ by M, so close, not bitwise)."""
+        full = N.DeviceLogits(self.cpu.model, self.cpu.cfg, batch=1, backend="numpy")
+        want = full([self.SEQ[:k + 1] for k in range(len(self.SEQ))])
+        for pre in (0, 5):
+            kv = N.KVCache(self.cpu.model, self.cpu.cfg, 3, "numpy", prefill=pre > 0)
+            for g, w in zip(self.kv_rows(kv, pre), want[max(pre - 1, 0):]):
+                np.testing.assert_allclose(g, w, rtol=0, atol=1e-5)
+
+    def test_kv_answers_same_as_no_cache(self):
+        want = self.cpu.answers(QUESTIONS)
+        want_ids = self.cpu.last_ids
+        for batch, prefill in ((1, None), (1, False), (3, False), (3, True)):
+            c = N.Chat(self.tmp.name, "numpy", batch, kv=True, prefill=prefill)
+            self.assertEqual(c.answers(QUESTIONS), want, (batch, prefill))
+            self.assertEqual(c.last_ids, want_ids)
+
+    def test_inplace_needs_a_single_elementwise_consumer(self):
+        from numpy_grad_compiler import trace
+        from numpy_grad_compiler.device import DeviceGraph
+        prev = ng.set_default_dtype(np.float32)
+        try:
+            x, s = ng.Tensor(np.zeros((2, 3), np.float32)), ng.Tensor(np.ones((2, 3), np.float32))
+            g = trace(lambda a, b: [a * b + 1.0, a * 2.0], [x, s])
+        finally:
+            ng.set_default_dtype(prev)
+        from numpy_grad_compiler.fuse import fuse
+        ir = fuse(g.ir)                                # a * b + 1.0 is one fused node
+        with self.assertRaises(ValueError):           # x0 has two consumers
+            DeviceGraph._check_inplace(ir, [(0, 0)])
+        with self.assertRaises(ValueError):           # output 1 does not read x1
+            DeviceGraph._check_inplace(ir, [(1, 1)])
+        self.assertEqual(DeviceGraph._check_inplace(ir, [(0, 1)]), {ir["outputs"][0]: "x1"})
+
+    @unittest.skipUnless(os.environ.get("NGC_TEST_OPENCL") and opencl_available(),
+                         "set NGC_TEST_OPENCL=1 (needs pyopencl and a device)")
+    def test_opencl_kv_cache_is_bitwise_the_full_graph(self):
+        full = N.DeviceLogits(self.cpu.model, self.cpu.cfg, batch=1, backend="opencl")
+        want = full([self.SEQ[:k + 1] for k in range(len(self.SEQ))])
+        for pre in (0, 5):
+            kv = N.KVCache(self.cpu.model, self.cpu.cfg, 3, "opencl", prefill=pre > 0)
+            for g, w in zip(self.kv_rows(kv, pre), want[max(pre - 1, 0):]):
+                np.testing.assert_array_equal(g, w)
+        for batch, prefill in ((1, True), (3, False)):
+            gpu = N.Chat(self.tmp.name, "opencl", batch, kv=True, prefill=prefill)
+            self.assertEqual(gpu.answers(QUESTIONS), self.cpu.answers(QUESTIONS))
+
     @unittest.skipUnless(os.environ.get("NGC_TEST_OPENCL") and opencl_available(),
                          "set NGC_TEST_OPENCL=1 (needs pyopencl and a device)")
     def test_opencl_logits_and_answers(self):
@@ -233,6 +293,8 @@ class TestRealCheckpoint(unittest.TestCase):
         self.assertTrue(cpu[0].startswith("我是 nami-lm"), cpu[0])
         if os.environ.get("NGC_TEST_OPENCL") and opencl_available():
             self.assertEqual(N.Chat(d, "opencl", 4).answers(self.QS), cpu)
+            self.assertEqual(N.Chat(d, "opencl", 1, kv=True).answers(self.QS), cpu)
+            self.assertEqual(N.Chat(d, "opencl", 4, kv=True).answers(self.QS), cpu)
 
 
 if __name__ == "__main__":
