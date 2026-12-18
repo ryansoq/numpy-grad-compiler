@@ -267,7 +267,14 @@ print(dump_fusion_map(fast.plan))
 python -m numpy_grad_compiler.bundle export-nami <nami-lm runs/best> nami.bundle   # 只讀 runs/best
 python -m numpy_grad_compiler.bundle check nami.bundle
 python -m numpy_grad_compiler.bundle fusion-map nami.bundle --backend numpy
+python -m numpy_grad_compiler.bundle profile nami.bundle --backend numpy   # CPU 每步時間 -> compiled/numpy/timings.json
+python -m numpy_grad_compiler.viz nami.bundle -o nami.html                 # 一個 HTML 檔，點開就能看圖
 ```
+
+**看圖**：`tools/viz/bundle_viewer.html` 是單一靜態檔（JS 內嵌、不連網路）。直接打開再把 bundle 資料夾拖進去，
+或用上面的 `viz` 指令把 JSON 嵌進去。由上往下畫 DAG（輸入、參數、常數、op 樣式不同，輸出有 OUT 標記）；
+點節點看 attr、輸入輸出 id、形狀和參數名；`blocks.N` 收成可展開的群組；有 plan.json 時每個 kernel 一個顏色、
+列出它跑了哪些原始節點；有 timings.json（格式見規格附錄 A）時依每步毫秒數上色並畫長條；可搜 op 或參數名。
 
 驗證（`tests/test_bundle.py`，只用 CPU）：toy 模型（float32/float64）、nami-lm 形狀、以及 `NAMI_LM_DIR=runs/best`，
 存 → 讀 → 跑的輸出和 eager numpy-grad **位元相同**（eager、NumPy 融合後端、以及測試裡一個只照規格寫的 30 行讀取器）。

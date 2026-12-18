@@ -241,6 +241,7 @@ and writes `compiled/<backend>/` inside the bundle directory (or `plan_dir`):
 compiled/<backend>/plan.json     fused graph + fusion map
 compiled/<backend>/kernels.cl    generated OpenCL (backend "opencl")
 compiled/<backend>/kernels.py    generated NumPy functions (backend "numpy")
+compiled/<backend>/timings.json  optional per-step times (appendix A)
 ```
 
 It is a **cache derived from the bundle, never a replacement**: it is not in
@@ -287,6 +288,10 @@ fused_t17  kernel  t16:mul + t17:masked_fill
 -          eager   t18:softmax
 ```
 
+A `fusion_map` entry may also carry `"ms"` (a number, milliseconds per call).
+The compiler does not write it today; a viewer shows it like a timings.json
+`ms` (appendix A). Readers that do not know it ignore it.
+
 ---
 
 ## 7. Writing a bundle (numpy-grad-compiler)
@@ -310,3 +315,73 @@ python -m numpy_grad_compiler.bundle fusion-map nami.bundle --backend numpy
 traces nami-lm's forward at `(batch, max_seq_len)` int64 token ids → float32
 logits `(batch, max_seq_len, vocab)`, and adds `tokenizer_vocab.json` as an
 extra file.
+
+---
+
+## Appendix A. timings.json (optional, compiler-only)
+
+Per-step run times of one compiled plan, for people and for the viewer
+(`tools/viz/bundle_viewer.html`). Like plan.json it is a derived file and not
+part of the bundle: not in the manifest, ignored by bundle readers. The
+compiler writes it to `compiled/<backend>/timings.json`, next to the plan it
+timed:
+
+```
+python -m numpy_grad_compiler.bundle profile <bundle> --backend numpy --runs 10
+```
+
+```json
+{
+  "format": "ng-timings",
+  "timings_version": 1,
+  "bundle": {"name": "nami-lm:best", "format_version": 1, "graph_sha256": "...", "weights_sha256": "..."},
+  "compiler": "<sha256 of numpy_grad_compiler/*.py, as in plan.json>",
+  "backend": "numpy",
+  "device": "cpu",
+  "clock": "wall",
+  "stat": "median",
+  "runs": 10,
+  "unit": "ms",
+  "total_ms": 30.716,
+  "steps": [
+    {"step": 0,  "kind": "eager",  "name": null,        "members": ["t1"],         "ms": 0.076},
+    {"step": 15, "kind": "kernel", "name": "fused_t17", "members": ["t16", "t17"], "ms": 0.26}
+  ]
+}
+```
+
+| key | meaning |
+|---|---|
+| `format`, `timings_version` | `"ng-timings"`, `1`. Same versioning rules as the bundle: add keys freely, bump for a change of meaning. |
+| `bundle` | the plan's `bundle` block: which graph.json / weights.npz were timed |
+| `compiler`, `backend` | as in plan.json. A viewer warns when they differ from the plan it shows (the steps may not match) |
+| `device` | where the clock ran: `"cpu"` now. `"gpu"` is reserved for device profiling (OpenCL events), not written yet |
+| `clock`, `stat`, `runs` | `"wall"` = `time.perf_counter` around each step; `stat` over `runs` timed calls (after one warm-up call) |
+| `unit` | always `"ms"` |
+| `total_ms` | sum of the steps' `ms`; the sum of per-step medians, not the time of one whole call |
+| `steps` | one entry per timed step. **Required: `members`, `ms`.** `members` are original graph.json node ids, exactly the plan step's `members`; a reader matches steps by them (a timings.json can be read without plan.json). `step` (index in `fusion_map`), `kind` and `name` are copies for people. |
+
+Each step's `ms` is the per-call time of that step alone. On the CPU every
+fused-IR node is timed on its own and a step's `ms` is the sum of its covered
+nodes' medians; `"kind": "folded"` steps (computed once at build) are not in a
+CPU plan. Inputs are zeros of the declared shapes (token id 0), which is fine
+for a dense forward whose cost does not depend on the values.
+
+---
+
+## Appendix B. Viewer
+
+`tools/viz/bundle_viewer.html` is one static file (inline JS, no network).
+Open it and drop a bundle folder on it, or pick graph.json, manifest.json,
+plan.json and timings.json. Or embed a bundle for one-click viewing:
+
+```
+python -m numpy_grad_compiler.viz <bundle> -o nami.html
+python -m numpy_grad_compiler.viz <bundle> -o nami.html --compile numpy --profile
+```
+
+It draws graph.json top-down (inputs, params, consts and ops styled apart,
+outputs marked), groups params named `<name>.<N>.*` (e.g. `blocks.3.*`) with
+the ops that use them into collapsible blocks, colors the fusion steps of a
+plan.json, and shades steps by `ms`. Only JSON is embedded, never weights.
+URL hash options: `#color=kind|fusion|timing&expand=all|blocks.0,blocks.1&select=t17&q=matmul&weights=0`.
