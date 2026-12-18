@@ -11,6 +11,7 @@ How it works (no change to numpy-grad):
 
 IR (see docs/design.md):
   {"version": 0,
+   "dtype":   "float32",                                        # numpy-grad's default dtype while tracing
    "inputs":  [{"id": "x0", "shape": [...], "dtype": "..."}],   # given at run time
    "params":  [{"id": "W",  "shape": [...], "dtype": "..."}],   # values in Graph.values
    "consts":  [{"id": "c0", "shape": [], "dtype": "float32", "value": 0.5}],
@@ -90,30 +91,41 @@ class Graph:
         self.values = values      # id -> np.ndarray for params and consts
         self.outputs = outputs    # eager outputs of the traced call (np arrays)
 
-    def to_json(self) -> str:
-        """JSON with one node per line, so it reads like a program."""
-        ir = self.ir
-        lines = ["{", f'  "version": {ir["version"]},']
-        for key in ("inputs", "params", "consts", "nodes"):
-            items = ir[key]
-            lines.append(f'  "{key}": [')
-            for i, item in enumerate(items):
-                comma = "," if i < len(items) - 1 else ""
-                lines.append("    " + json.dumps(item, ensure_ascii=False) + comma)
-            lines.append("  ],")
-        lines.append(f'  "outputs": {json.dumps(ir["outputs"])}')
-        lines.append("}")
-        return "\n".join(lines) + "\n"
+    def to_json(self, header=None) -> str:
+        """JSON with one node per line, so it reads like a program.
+        header: extra top-level keys written first (e.g. a bundle's format)."""
+        return ir_to_json(self.ir, header)
 
     def save(self, path):
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(self.to_json())
+
+
+LIST_KEYS = ("inputs", "params", "consts", "nodes")
+
+
+def ir_to_json(ir, header=None) -> str:
+    """An IR dict as JSON text: scalar keys first, then one item per line."""
+    head = dict(header or {})
+    head.update((k, v) for k, v in ir.items() if k not in LIST_KEYS + ("outputs",))
+    lines = ["{"] + [f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)},"
+                     for k, v in head.items()]
+    for key in LIST_KEYS:
+        items = ir[key]
+        lines.append(f'  "{key}": [')
+        for i, item in enumerate(items):
+            comma = "," if i < len(items) - 1 else ""
+            lines.append("    " + json.dumps(item, ensure_ascii=False) + comma)
+        lines.append("  ],")
+    lines.append(f'  "outputs": {json.dumps(ir["outputs"])}')
+    lines.append("}")
+    return "\n".join(lines) + "\n"
 
 
 class _Recorder:
     def __init__(self, params: dict):
-        self.ir = {"version": 0, "inputs": [], "params": [], "consts": [],
-                   "nodes": [], "outputs": []}
+        self.ir = {"version": 0, "dtype": np.dtype(ng.get_default_dtype()).name,
+                   "inputs": [], "params": [], "consts": [], "nodes": [], "outputs": []}
         self.values = {}
         self.ids = {}          # id(python object) -> IR id
         self.keep = []         # hold every object we gave an id, so id() is never reused

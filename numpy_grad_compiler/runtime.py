@@ -40,10 +40,11 @@ Tensor = ng.Tensor
 @contextlib.contextmanager
 def _default_dtype(ir):
     """numpy-grad casts every Tensor to its default dtype, so run in the dtype
-    the graph was traced in (the first float param/input)."""
+    the graph was traced in: ir["dtype"], or (older IR) the first float param/input)."""
     floats = [d["dtype"] for k in ("params", "inputs") for d in ir[k]
               if d["dtype"].startswith("float")]
-    prev = ng.set_default_dtype(np.dtype(floats[0]) if floats else ng.get_default_dtype())
+    want = ir.get("dtype") or (floats[0] if floats else None)
+    prev = ng.set_default_dtype(np.dtype(want) if want else ng.get_default_dtype())
     try:
         yield
     finally:

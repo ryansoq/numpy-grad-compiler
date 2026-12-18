@@ -321,6 +321,7 @@ class DeviceGraph:
         self.sources = []      # (kernel name, source) -> one program
         self.n_host = 0        # nodes that run on the host each call
         self.n_epilogue = 0
+        self.fusion = []       # [{"kind", "name", "covers": [IR node ids]}] in plan order
 
         const = {i for i in values}
         for d in ir["inputs"]:
@@ -339,6 +340,7 @@ class DeviceGraph:
             if all(i in const for i in node["in"]):           # fold: compute once now
                 env[node["id"]] = eager_node(node, env)
                 const.add(node["id"])
+                self.fusion.append({"kind": "folded", "name": None, "covers": [node["id"]]})
                 continue
             if node["id"] in epi:                              # runs in its consumer
                 continue
@@ -397,10 +399,12 @@ class DeviceGraph:
             return "bool" if env[i].dtype == bool else str(env[i].dtype)
         return "float32"
 
-    def _kernel(self, src_fn, node, gsize, lsize, args):
+    def _kernel(self, src_fn, node, gsize, lsize, args, covers=None):
         name = f"k{len(self.sources)}_{_cname(node['id'])}"
         self.sources.append((name, src_fn(name)))
         self.steps.append(["kernel", name, gsize, lsize, args])
+        self.fusion.append({"kind": "kernel", "name": name,
+                            "covers": covers or [node["id"]]})
         self._new(node["id"])
 
     # ------------------------------------------------------------ one node
@@ -416,6 +420,7 @@ class DeviceGraph:
                          node, g1, (64,), i + [node["id"]])
         elif op == "reshape":
             self.dev[node["id"]] = self.buf(i[0])    # same bytes, new shape
+            self.fusion.append({"kind": "alias", "name": None, "covers": [node["id"]]})
             if i[0] in self.produced:
                 self.produced.add(node["id"])
         elif op == "transpose":
@@ -444,6 +449,7 @@ class DeviceGraph:
             self._plan_gemm(node, None, env)
         else:
             self.steps.append(["host", node])
+            self.fusion.append({"kind": "host", "name": None, "covers": [node["id"]]})
             self.n_host += 1
             self._new(node["id"])
 
@@ -465,7 +471,8 @@ class DeviceGraph:
         args.append(target["id"])
         self._kernel(lambda nm: gemm_kernel(self.shapes[a], self.shapes[b], out_shape, nm,
                                             epilogue, self.acc),
-                     target, gsize, (TS, TS, 1), args)
+                     target, gsize, (TS, TS, 1), args,
+                     covers=[mm["id"]] + ([consumer["id"]] if consumer is not None else []))
 
     # ------------------------------------------------------------ run
     def _host(self, i):
