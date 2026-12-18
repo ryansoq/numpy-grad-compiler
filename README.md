@@ -84,3 +84,67 @@ epilogue 省下的是 GPU 上的讀寫，在這個大小看不出來。下一步
 
 OpenCL 測試（venv 裡裝 pyopencl）：`NGC_TEST_OPENCL=1 .venv/Scripts/python -m unittest discover -s tests -t .`
 在裝置上跑每個逐元素 op 和整個 nami-lm 形狀的 forward，警告當錯誤（不能偷偷退回 eager）。
+
+## v0.2：nami-lm 推論在 GPU 上（greedy 生成，考試、OpenAI 相容 server）
+
+從 nami-lm 的 checkpoint 資料夾（`model_weights.json` + `tokenizer_vocab.json` + `phase0_qa.jsonl`，例如
+`nami-lm/runs/best`）讀權重和詞表**當資料**，不 import nami-lm，也不寫進那個資料夾。
+
+```bash
+python -m numpy_grad_compiler.nami_lm chat <model_dir> "Nami是誰？"         # 一問一答
+python -m numpy_grad_compiler.nami_lm exam <model_dir> --batch 8 \
+       --nami <nami-lm repo> --temps D:/Nami/logs/temps.csv --out exam.json # 考 exam v2，和 nami-lm 比
+python -m numpy_grad_compiler.nami_serve <model_dir>                        # http://127.0.0.1:18809/v1
+```
+
+| 檔案 | 做什麼 |
+|---|---|
+| `numpy_grad_compiler/nami_lm.py` | 讀 checkpoint、WordTokenizer、web_chat.chat 的前後處理、greedy 生成（cpu / opencl）、exam v2 |
+| `numpy_grad_compiler/nami_serve.py` | `/v1/chat/completions`（含 stream）、`/v1/models`；前處理抄自 nami-lm 的 openai_server.py |
+
+**從 nami-lm 抄過來的**（nami-lm 改了這裡要跟著改）：模型（`models.NamiShaped`，同樣的 `numpy_grad.nn` 層）、
+WordTokenizer、`web_chat.chat` 的流程（`_normalize` → `_pick_prompt` → 留最後 40 個 token →
+`generate(max_new=40, temperature=0.05, rep penalty 1.6 / 最近 12 個, EOS ∎)` → `_trim_answer`）、
+`privacy.row_is_private`、exam v2 的計分（`hit_v2`）、server 的前處理（只看最後一則 user 訊息、去掉 Orca/OpenCode 的包裝、
+只留本人的那一行、最多最後 48 個字）。題目從 `exam2_items.py` 用 `ast` 讀字面值，不執行那個檔案。
+server 沒有抄 nami-lm 的 Orca 回信 tool call 和 MEMORY tidy-up；有 tools 的請求也只回文字。
+
+nami-lm 的 `generate()` 除以 temperature、softmax、取 argmax，其實就是 greedy（沒用到亂數）。這裡在 host 上對
+logits 那一列做一模一樣的運算，所以兩條路只差在 logits。
+
+後端：
+- `cpu`：numpy-grad eager，一次一句、剛好那個長度，和 nami-lm 同樣的 op 同樣的順序（參考答案）。
+- `opencl`：v0.1 的 DeviceGraph。只 trace 一張 `(B, 64)` 的圖：句子補 0 到 64（causal attention，後面補的不會影響前面），
+  再用 one-hot `sel (B, 1, 64)` 在 head 之前挑出每句最後一個位置，所以只算、只讀回 `(B, 1, vocab)` 的 logits。
+  每次呼叫跑 B 句；考試時 B 個位子一直有人，一句結束就換下一題。每一步都重算整句（還沒有 KV cache）。
+
+### 數字（2026-12-18，同一台機器，GPU 和另一個 worker 共用，nami-lm runs/best = e7a-twostage-s42）
+
+exam v2（420 題）：
+
+| | 分數 | 和 nami-lm 同答案 | 生成時間 | 整個考試（含載入、編譯） |
+|---|---|---|---|---|
+| nami-lm `exam.py --v2`（numpy-grad CPU） | 114/420 | — | — | 30.6–37.6 s（另起一個 process） |
+| 這裡 `--backend cpu` | 114/420 | 420/420 | 32.2 s | 33.1 s |
+| 這裡 `--backend opencl --batch 1` | 114/420 | 419/420 | 10.1 s | 12.0 s |
+| **這裡 `--backend opencl --batch 8`** | **114/420** | **419/420** | **2.83 s** | **4.9 s** |
+| 這裡 `--backend opencl --batch 32` | 114/420 | 419/420 | 2.33 s | 9.4 s（編譯 6.2 s） |
+
+（第一次編譯 kernel 約 7 s，之後 pyopencl 有快取約 1 s。）分項分數完全一樣：para 77/195、everyday 7/90、reason 5/45、ocean 3/42、unknown 22/48。
+
+唯一不同的一題 `妳喜歡大海嗎？`：nami-lm「我喜歡學大海洋，也剛小魚會陪著他睡覺。」，GPU「我喜歡學大海，也寶水很怕」（兩個都算對）。
+第 7 個 token 是平手：CPU 上「洋」30.464470 vs「，」30.464464，只差 6e-6（float32 在 30 附近約 3 個 ulp），
+而 GPU 這一列 logits 和 CPU 差最多 2.3e-5（GEMM 加總順序不同，見 design.md 的誤差標準），所以順序翻過來。
+不是 bug；要一模一樣只能讓 GPU 用和 OpenBLAS 一樣的加總順序。
+
+server（18809，GPU）和 nami-lm 自己的 18808 答案逐字相同，每個請求約 20–60 ms：
+
+| 問 | 18809 回答 |
+|---|---|
+| Nami是誰？ | 厲害的AI工程師夥伴 誰養什麼時候？Ryan是工程師 ship的 |
+| 妳是誰？ | 我是 nami-lm，能幫她的？ |
+| Kaspa是什麼？ | 基於BlockDAG的區塊鏈 用什麼共識？GhostDag協議 |
+| 現在幾點？ | 我看不到時鐘，請坐著卡欠腳踏車。 |
+
+測試：`tests/test_nami_lm.py`（用小的隨機 checkpoint，只用 CPU；`NGC_TEST_OPENCL=1` 加跑 GPU；
+`NAMI_LM_DIR=<runs/best>` 加跑真的 checkpoint）。
