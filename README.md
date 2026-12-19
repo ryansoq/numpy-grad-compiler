@@ -374,6 +374,26 @@ python benchmarks/train_compare.py compare ng.json gpu.json
 NGC_TEST_OPENCL=1 python -m unittest tests.test_autodiff
 ```
 
-還沒做的：layer_norm 有 beta、cross_entropy 的 `reduction="mean"`、dropout（p > 0）在 GPU trainer 上會拒絕
-（CPU 參考都支援，除了 dropout）；checkpoint 存檔（`gpu.param_values()` 拿得到參數）；nami-lm 的長度分桶
-（每種長度一張圖，或照上面補到 64）。
+### v1b（2026-12-19）：三個 op 補齊、訓練 nami-lm 真的模型
+
+- **layer_norm 有 beta、cross_entropy `reduction="mean"`、dropout（p > 0）** GPU trainer 都支援了。
+  dropout：`trace()` 把它記成 `mul(x, keep)`，`keep` 是多出來的圖輸入（`role: "dropout_mask"`），
+  `trace.dropout_masks(ir, rng)` 照 numpy-grad 的式子抽（`random_sample(shape) >= p`、除以 `1 - p`，同一個 `np.random`
+  流），所以同一個 seed 在 CPU 上和 numpy-grad **逐 bit 相同**（`test_dropout_seeded_mask_is_bitwise_numpy_grad`），
+  GPU 在 1e-4 內（`test_every_op_grad_on_device` 現在每個 op 都跑，含 dropout 的三個例子）。numpy-grad 沒改。
+- **幾張圖共用一組權重**：`TrainStep(share=...)` / `gpu_trainer(share=...)`：參數、gradient、AdamW 的 m/v、步數、loss 環共用；
+  `TrainGraph(unweighted=True)` 多一個輸出（沒加權的平均 CE），每步留在 GPU 上，一個 epoch 讀一次。
+- **`python -m numpy_grad_compiler.nami_train`**：在 nami-lm 的 checkout 裡取代 `train.py --auto`。用它自己的 `GPTMini`、
+  語料、詞表、init、lr 排程、`np.random` 呼叫順序（所以 batch 一模一樣），長度分桶補到 8 張圖之一（T = 8…64，
+  補的位置權重 0），寫出一樣的 `model_weights.json`、`tokenizer_vocab.json`、`experiments.jsonl` 和 nightly 會讀的 log。
+- **A/B**（`benchmarks/nami_ab.py`，兩份 nami-lm 的複本跑它們自己的 `nightly.py --no-synth --stage1 runs/stage1`，
+  只換 train.py 那一步）：同樣從 runs/stage1、同樣的凍結語料（runs/best/phase0_qa.jsonl）、同樣 61 個 epoch（22,204 步）：
+
+| | 訓練時間 | ms / 步 | loss ep 0 / 10 / 20 / 60 | exam v1 | v2 | fluency | strict | nightly.decide |
+|---|---|---|---|---|---|---|---|---|
+| A：numpy-grad OpenCL（nightly 原本的路） | 1020.5 s | 46.0 | 4.3571 / 1.0007 / 0.2066 / 0.1055 | 105 | 112 | 74.4 | 48 | REVERT |
+| **B：compiler GPU** | **90.7 s** | **4.09** | 4.3571 / 1.0006 / 0.2084 / 0.1055 | 104 | 119 | 70.4 | 47 | REVERT |
+| runs/best（昨晚 03:02 numpy-grad，同語料，65 ep） | 1203 s | 50.8 | 4.3571 / 1.0008 / 0.2076 / 0.1055 | 107 | 114 | 73.4 | 48 | — |
+
+  數字在 `benchmarks/results/v1b-2026-12-19/nami_ab.json`。兩邊的差都在 numpy-grad 自己跑兩次的差的範圍內
+  （exam 一個 seed 的標準差：v1 約 5.6、v2 約 7.5）。8 張圖第一次編譯 97 s，之後 pyopencl 的快取 3.3 s。
