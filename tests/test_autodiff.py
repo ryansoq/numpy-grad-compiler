@@ -313,6 +313,23 @@ class TestTrainOpenCL(unittest.TestCase):
         dev.step([ids, tgt, w])
         self.assertAlmostEqual(dev.grad_norms(), total, delta=1e-5 * total)
 
+    def test_device_training_is_deterministic(self):
+        """No atomics, fixed reduction orders: two runs give the same bits."""
+        B, T, V, N = 4, 32, 500, 8
+        model, _ = nami_shaped(batch=B, max_seq_len=T, vocab_size=V, num_layers=2)
+        tgr = TrainGraph(model, B, T)
+        runs = []
+        for _ in range(2):
+            gpu = tgr.gpu_trainer(backend=self.backend, lr=2e-3, weight_decay=0.02, max_norm=0.5)
+            r = _rng(10)
+            for k in range(N):
+                ids = r.integers(0, V, (B, T + 1))
+                gpu.step(ids[:, :-1], ids[:, 1:], np.ones((B, T), np.float32))
+            runs.append((gpu.losses(), gpu.param_values()))
+        self.assertEqual(runs[0][0], runs[1][0])
+        for p in runs[0][1]:
+            np.testing.assert_array_equal(runs[0][1][p], runs[1][1][p], err_msg=p)
+
     def test_n_steps_loss_curve_matches_numpy_grad(self):
         B, T, V, N = 8, 64, 5715, 30
         hp = dict(lr=2e-3, weight_decay=0.02, max_norm=0.5)

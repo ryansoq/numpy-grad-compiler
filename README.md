@@ -330,10 +330,11 @@ loss 和 gradient 都和長度 L 的那批一樣（`test_padding_with_zero_weigh
 |---|---|---|
 | CPU：每個 op 的 backward（27 種，float32 和 float64）、整個 nami-lm 形狀的 40 個 gradient | 和 numpy-grad `loss.backward()` **逐 bit 相同** | 相同 |
 | CPU：N 步（IR backward + numpy-grad 的 clip / AdamW）vs numpy-grad 自己的 loop | loss 和參數**逐 bit 相同** | 相同（5 步） |
-| GPU：每個 op 的 gradient、nami-lm 形狀（B 8 × T 64）的 40 個 gradient | max \|gpu − cpu\| ≤ 1e-4 × max \|cpu\|（每個 gradient） | **5.6e-6** |
+| GPU：每個 op 的 gradient、nami-lm 形狀（B 8 × T 64）的 40 個 gradient | max \|gpu − cpu\| ≤ 1e-4 × max \|cpu\|（每個 gradient） | **5.3e-6** |
 | GPU：fused clip + AdamW kernel | 給一樣的 gradient，參數**逐 bit 相同** | 相同（3 步） |
 | GPU：grad norm | 相對 1e-5 | 通過 |
-| GPU：30 步 loss 曲線 | 每步相對差 < 1e-3 | **2.0e-4** |
+| GPU：30 步 loss 曲線 | 每步相對差 < 1e-3 | **1.9e-4** |
+| GPU：同樣的輸入跑兩次 | loss 和參數逐 bit 相同（沒有 atomics） | 相同 |
 
 GEMM 的加總順序和 OpenBLAS 不同（見 v0.1 的誤差標準），所以 GPU 只能「float32 捨入的範圍內」，不是逐 bit。
 

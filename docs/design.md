@@ -113,5 +113,5 @@ pinned 記憶體讀回只要 2.2 ms，但再複製到新陣列又變 5.6 ms；�
 - **為什麼一步是 GPU-bound 而不是 launch-bound**：pyopencl + AMD 一次 launch 只要 1.3–2.3 µs（量過），
   真正讓 host 和 GPU 一前一後的是 host 指標的複製（連 non-blocking 都等 queue 空）。所以每步的輸入用 pinned staging +
   device 端複製，loss 留在 GPU 上。
-- **誤差標準**：CPU 逐 bit；GPU 每個 gradient max |gpu − cpu| ≤ 1e-4 × max |cpu|（量到 5.6e-6），AdamW kernel 逐 bit，
-  N 步 loss 曲線每步相對差 < 1e-3（30 步量到 2.0e-4）。
+- **誤差標準**：CPU 逐 bit；GPU 每個 gradient max |gpu − cpu| ≤ 1e-4 × max |cpu|（量到 5.3e-6），AdamW kernel 逐 bit，
+  N 步 loss 曲線每步相對差 < 1e-3（30 步量到 1.9e-4）；GPU 跑兩次逐 bit 相同。
