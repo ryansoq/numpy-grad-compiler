@@ -24,7 +24,7 @@ b-row batch's (causal attention: padding after a token never changes it;
 tests.test_autodiff padding test). The 8 graphs share one set of weights and
 one AdamW state (TrainStep share=). The logged loss (unweighted mean CE per
 batch, train.py's bpb basis) is a second graph output kept on the device and
-read once per epoch.
+read once per epoch (every LOG // 2 = 2048 steps in longer epochs).
 
 --epochs N stops after N epochs (the A/B gives both arms the same tokens);
 the time budget still applies.
@@ -54,6 +54,37 @@ def graph_len(T, max_t):
         if g >= T:
             return min(g, max_t)
     raise ValueError(f"sequence length {T} > {GRAPH_T[-1]}")
+
+
+class EpochLosses:
+    """The tracked per-step values (unweighted mean CE) of one epoch.
+
+    The device keeps only the last trainer.LOG (4096) steps in its loss ring,
+    so an epoch longer than that must be read part-way: stepped() drains the
+    ring every LOG // 2 steps, done() drains the rest. Epochs of at most
+    LOG // 2 steps still read it once, at the end."""
+
+    def __init__(self, trainer):
+        self.trainer = trainer
+        self.every = max(1, trainer.LOG // 2)
+        self.values, self.pending = [], 0
+
+    def _drain(self):
+        self.trainer.losses()
+        self.values += [v[0] for v in self.trainer.tracked()]
+        self.pending = 0
+
+    def stepped(self):
+        self.pending += 1
+        if self.pending >= self.every:
+            self._drain()
+
+    def done(self, n_steps):
+        if self.pending or not self.values:
+            self._drain()
+        if len(self.values) != n_steps:
+            raise RuntimeError(f"tracked {len(self.values)} losses for {n_steps} steps")
+        return self.values
 
 
 def pad_batch(batch, Tg, B=BATCH):
@@ -167,7 +198,7 @@ def main(argv=None):
             progress = min((epoch - warmup_epochs) / max(expected_epochs - warmup_epochs, 1), 1.0)
             cur_lr = lr * 0.5 * (1 + np.cos(np.pi * progress))
         cur_lr = max(cur_lr, lr * 0.0001)
-        sizes = []
+        sizes, log = [], EpochLosses(first)
         epoch_buckets = sorted(buckets.keys())
         np.random.shuffle(epoch_buckets)
         for L in epoch_buckets:
@@ -179,10 +210,8 @@ def main(argv=None):
                 trainers[Tg].step(*pad_batch(batch, Tg), lr=float(cur_lr))
                 sizes.append(len(batch))
                 steps += 1
-        first.losses()                          # one download per epoch
-        unweighted = [v[0] for v in first.tracked()]
-        if len(unweighted) != len(sizes):
-            raise RuntimeError(f"tracked {len(unweighted)} losses for {len(sizes)} steps")
+                log.stepped()                   # drains the ring before it wraps
+        unweighted = log.done(len(sizes))
         total = sum(x * n for x, n in zip(unweighted, sizes))
         avg_loss = total / max(sum(sizes), 1)
         if not math.isfinite(avg_loss):
