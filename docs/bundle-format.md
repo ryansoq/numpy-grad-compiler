@@ -355,7 +355,7 @@ python -m numpy_grad_compiler.bundle profile <bundle> --backend numpy --runs 10
 | `format`, `timings_version` | `"ng-timings"`, `1`. Same versioning rules as the bundle: add keys freely, bump for a change of meaning. |
 | `bundle` | the plan's `bundle` block: which graph.json / weights.npz were timed |
 | `compiler`, `backend` | as in plan.json. A viewer warns when they differ from the plan it shows (the steps may not match) |
-| `device` | where the clock ran: `"cpu"` now. `"gpu"` is reserved for device profiling (OpenCL events), not written yet |
+| `device` | where the clock ran: `"cpu"`, or `"gpu"` for device profiling (OpenCL events, v1 training: see below) |
 | `clock`, `stat`, `runs` | `"wall"` = `time.perf_counter` around each step; `stat` over `runs` timed calls (after one warm-up call) |
 | `unit` | always `"ms"` |
 | `total_ms` | sum of the steps' `ms`; the sum of per-step medians, not the time of one whole call |
@@ -366,6 +366,18 @@ fused-IR node is timed on its own and a step's `ms` is the sum of its covered
 nodes' medians; `"kind": "folded"` steps (computed once at build) are not in a
 CPU plan. Inputs are zeros of the declared shapes (token id 0), which is fine
 for a dense forward whose cost does not depend on the values.
+
+**GPU training step (v1, `benchmarks/train_gpu.py`).** Same format, with
+`"device": "gpu"`, `"clock": "opencl-events"` (each kernel's event start..end
+in a normal pipelined step), `"backend": "opencl-train"`, and `"graph": "train"`:
+`members` are ids of the *training* IR (`autodiff.backward`: forward `t*`
+plus backward `g*`), which is not a bundle's graph.json, so `bundle` is null.
+Extra keys, ignored by readers that do not know them: per step `phase`
+(`forward` / `backward` / `optimizer`; optimizer steps have no members),
+`isolated_ms` (median event time with the kernel re-run alone 10 times) and
+`isolated_wall_ms` (enqueue + finish around one launch, so it includes the
+launch latency); top level `batch`, `seq`, `by_phase`, `n_kernels`,
+`tokens_per_s`, `isolated_total_ms`, `isolated_wall_total_ms`.
 
 ---
 

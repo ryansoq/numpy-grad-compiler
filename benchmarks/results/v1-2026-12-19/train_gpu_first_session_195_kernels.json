@@ -1,0 +1,82 @@
+{
+ "when": "2026-12-19 10:00:33",
+ "hp": {
+  "lr": 0.002,
+  "weight_decay": 0.02,
+  "max_norm": 0.5
+ },
+ "seq": 64,
+ "runs": [
+  {
+   "impl": "compiler",
+   "batch": 8,
+   "trace_backward_fuse_s": 0.09,
+   "build_s": 0.18,
+   "kernels_per_step": 195,
+   "steps": 300,
+   "ms_per_step": 7.464,
+   "tokens_per_s": 68599.2,
+   "est_min_for_chars": 5.35,
+   "device_ms_per_step": 1.83,
+   "by_phase": {
+    "forward": 0.5874,
+    "backward": 1.112,
+    "optimizer": 0.1306
+   },
+   "loss_first_last": [
+    6.5161,
+    5.0728
+   ]
+  },
+  {
+   "impl": "compiler",
+   "batch": 16,
+   "trace_backward_fuse_s": 0.18,
+   "build_s": 22.46,
+   "kernels_per_step": 195,
+   "steps": 300,
+   "ms_per_step": 11.105,
+   "tokens_per_s": 92206.8,
+   "est_min_for_chars": 3.98,
+   "device_ms_per_step": 4.6103,
+   "by_phase": {
+    "forward": 1.8011,
+    "backward": 2.6757,
+    "optimizer": 0.1335
+   },
+   "loss_first_last": [
+    6.4415,
+    4.835
+   ]
+  },
+  {
+   "impl": "compiler",
+   "batch": 32,
+   "trace_backward_fuse_s": 0.34,
+   "build_s": 22.09,
+   "kernels_per_step": 194,
+   "steps": 300,
+   "ms_per_step": 18.795,
+   "tokens_per_s": 108962.3,
+   "est_min_for_chars": 3.37,
+   "device_ms_per_step": 13.7947,
+   "by_phase": {
+    "forward": 3.1327,
+    "backward": 10.5304,
+    "optimizer": 0.1316
+   },
+   "loss_first_last": [
+    6.2717,
+    4.4588
+   ]
+  },
+  {
+   "impl": "numpy-grad cl",
+   "batch": 8,
+   "steps": 100,
+   "ms_per_step": 16.794,
+   "tokens_per_s": 30487.1,
+   "est_min_for_chars": 12.03
+  }
+ ]
+}

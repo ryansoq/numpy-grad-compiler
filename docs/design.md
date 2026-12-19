@@ -100,3 +100,18 @@ eager 174–189 ms → OpenCL 9.1–9.3 ms（約 20 倍）。一次呼叫：kern
 含啟動空檔約 3.5 ms；讀回 11.7 MB logits 3.4 ms（重用陣列）到 6.1 ms（新陣列，作業系統要給新分頁）。
 pinned 記憶體讀回只要 2.2 ms，但再複製到新陣列又變 5.6 ms；直接回傳同一個陣列會讓呼叫者手上的舊結果被覆寫，所以沒做。
 下一步：loss/argmax 在 GPU 上算，不讀回 logits；之後才值得把 GEMM 改成每個 work-item 算多個輸出。
+
+## v1：訓練（2026-12-19）
+- **backward 在 IR 上推**（`autodiff.backward`）：forward IR 後面接 backward 節點，規則逐條抄 numpy-grad 的 `_backward`，
+  gradient 累加順序照 numpy-grad 的 `Tensor._topo`（同一個反覆 DFS），每個 backward op 都有 NumPy 參考實作
+  （同一個式子、同一個順序）。所以 CPU 上整個訓練圖和 numpy-grad `loss.backward()` **逐 bit 相同**：這是 v1 的真值。
+  numpy-grad 一行沒改；新的 op（`matmul_nt/tn`、`unbroadcast`、`*_grad`…）只存在 compiler 的 IR 裡，`validate` 認得它們。
+- **只對需要的值求 gradient**：numpy-grad 也會算常數的 gradient 再丟掉，不影響任何 bit。
+- **GPU 計畫是 backend 的事**，IR 不變：view（reshape/transpose 變索引函式）、GEMM（三種 matmul 同一個 kernel，
+  batch 加總、split-K、epilogue、「只透過加法」的多個乘積共用 accumulator、同形狀互不相依的 GEMM 一次 launch）、
+  逐列 kernel、embedding gradient 用排序過的位置、AdamW 在一個大 buffer 上。
+- **為什麼一步是 GPU-bound 而不是 launch-bound**：pyopencl + AMD 一次 launch 只要 1.3–2.3 µs（量過），
+  真正讓 host 和 GPU 一前一後的是 host 指標的複製（連 non-blocking 都等 queue 空）。所以每步的輸入用 pinned staging +
+  device 端複製，loss 留在 GPU 上。
+- **誤差標準**：CPU 逐 bit；GPU 每個 gradient max |gpu − cpu| ≤ 1e-4 × max |cpu|（量到 5.6e-6），AdamW kernel 逐 bit，
+  N 步 loss 曲線每步相對差 < 1e-3（30 步量到 2.0e-4）。

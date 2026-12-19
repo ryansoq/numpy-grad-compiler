@@ -3,3 +3,6 @@ __pycache__/
 .deps/
 *.ir.json
 .venv/
+.gpu_last_release
+runs/
+scratch/

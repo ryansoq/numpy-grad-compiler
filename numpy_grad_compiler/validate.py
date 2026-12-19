@@ -135,7 +135,7 @@ def infer_shape(op, ins, attr, dtypes=None):
     if op == "cross_entropy":
         if ins[1] != a[:-1]:
             raise IRError(f"cross_entropy: targets {ins[1]} must be logits.shape[:-1] {a[:-1]}")
-        return ()
+        return a[:-1] if attr.get("reduction", "mean") == "none" else ()
     raise IRError(f"unknown op {op!r}")
 
 
@@ -173,9 +173,10 @@ def check_node(n, shapes, dtypes):
     if op == "fused":
         from .fuse import check_fused      # a fused node checks its own body
         return check_fused(n, shapes, dtypes)
-    if op not in OPS:
+    from .autodiff import BWD_ARITY, bwd_shape     # backward ops (v1)
+    if op not in OPS and op not in BWD_ARITY:
         raise IRError(f"{where}: unknown op {op!r}")
-    lo, hi = ARITY[op]
+    lo, hi = ARITY[op] if op in OPS else BWD_ARITY[op]
     if not lo <= len(n["in"]) <= hi:
         want = lo if lo == hi else f"{lo}-{hi}"
         raise IRError(f"{where}: {op} takes {want} inputs, got {len(n['in'])}")
@@ -183,8 +184,11 @@ def check_node(n, shapes, dtypes):
         if i not in shapes:
             raise IRError(f"{where}: input {i!r} is not defined (before this node)")
     try:
-        got = infer_shape(op, [shapes[i] for i in n["in"]], n.get("attr", {}),
-                          [dtypes[i] for i in n["in"]])
+        if op in BWD_ARITY:
+            got = bwd_shape(op, [shapes[i] for i in n["in"]], n.get("attr", {}))
+        else:
+            got = infer_shape(op, [shapes[i] for i in n["in"]], n.get("attr", {}),
+                              [dtypes[i] for i in n["in"]])
     except IRError as e:
         raise IRError(f"{where}: {e}") from None
     if tuple(n["shape"]) != got:

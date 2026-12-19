@@ -29,7 +29,9 @@ import copy
 from .validate import IRError, check_node
 
 ELEMENTWISE = {"add", "sub", "mul", "div", "neg", "pow_scalar", "exp", "log",
-               "relu", "gelu", "silu", "sqrt", "masked_fill"}
+               "relu", "gelu", "silu", "sqrt", "masked_fill",
+               # backward (autodiff.py, v1)
+               "gelu_grad", "silu_grad", "relu_grad", "sqrt_grad", "pow_grad"}
 
 
 def _use_counts(ir):

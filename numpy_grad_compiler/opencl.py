@@ -36,6 +36,18 @@ inline float silu_f(float x) {
     const float xc = clamp(x, -20.0f, 20.0f);   /* avoid overflow in exp(-x) */
     return x * (1.0f / (1.0f + exp(-xc)));
 }
+/* backward (v1): the formulas of numpy-grad's gelu / silu closures */
+inline float gelu_grad_f(float g, float x) {
+    const float c = 0.7978845608028654f;
+    const float t = tanh(c * (x + 0.044715f * pown(x, 3)));
+    const float d_inner = c * (1.0f + 0.134145f * pown(x, 2));
+    return g * (0.5f * (1.0f + t) + 0.5f * x * (1.0f - pown(t, 2)) * d_inner);
+}
+inline float silu_grad_f(float g, float x) {
+    const float xc = clamp(x, -20.0f, 20.0f);
+    const float sig = 1.0f / (1.0f + exp(-xc));
+    return g * (sig + x * sig * (1.0f - sig));
+}
 """
 
 
@@ -81,6 +93,22 @@ def op_expr(op, args, attr) -> str:
         return f"silu_f({a})"
     if op == "masked_fill":
         return f"({b} ? {float_literal(attr['value'])} : {a})"
+    # backward ops (autodiff.py): a is the incoming gradient
+    if op == "gelu_grad":
+        return f"gelu_grad_f({a}, {b})"
+    if op == "silu_grad":
+        return f"silu_grad_f({a}, {b})"
+    if op == "relu_grad":
+        return f"({b} > 0.0f ? {a} : 0.0f)"
+    if op == "sqrt_grad":
+        return f"{a} * 0.5f / {b}"
+    if op == "pow_grad":
+        p = float(attr["p"])
+        pw = (f"pown({b}, {int(p - 1)})" if (p - 1).is_integer()
+              else f"pow({b}, {float_literal(p - 1)})")
+        return f"{a} * {float_literal(p)} * {pw}"
+    if op == "copy":
+        return a
     raise ValueError(f"no OpenCL expression for {op!r}")
 
 

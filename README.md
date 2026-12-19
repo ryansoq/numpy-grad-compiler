@@ -279,3 +279,100 @@ python -m numpy_grad_compiler.viz nami.bundle -o nami.html                 # 一
 驗證（`tests/test_bundle.py`，只用 CPU）：toy 模型（float32/float64）、nami-lm 形狀、以及 `NAMI_LM_DIR=runs/best`，
 存 → 讀 → 跑的輸出和 eager numpy-grad **位元相同**（eager、NumPy 融合後端、以及測試裡一個只照規格寫的 30 行讀取器）。
 改一個位元組、改圖、少檔案、版本太新、偷加權重、pickle 都會被拒絕。
+
+## v1：在 GPU 上訓練（IR 自動微分 → 融合 → OpenCL，AdamW 一個 kernel）
+
+```python
+from numpy_grad_compiler.training import TrainGraph
+tg  = TrainGraph(model, batch=8, seq=64)        # trace 一步 → backward（IR 上推）→ fuse
+gpu = tg.gpu_trainer(lr=2e-3, weight_decay=0.02, max_norm=0.5)   # nami-lm 的設定
+for x, y in batches:
+    gpu.step(x, y, w, lr=cur_lr)                # forward + backward + clip + AdamW，全在 GPU
+losses = gpu.losses()                           # loss 留在 GPU 上，要的時候才讀
+ref = tg.cpu_trainer(lr=2e-3, weight_decay=0.02, max_norm=0.5)   # 參考答案：和 numpy-grad 逐 bit 相同
+```
+
+loss 是 nami-lm 的 `weighted_lm_loss`（LM-01）：`mean(w * cross_entropy(logits, targets, reduction="none"))`，
+每個位置一個權重。nami-lm 每句一個權重、同一批長度一樣：`(B, 1)` 廣播到 T 和這裡的 `(B, T)` 是一樣的數字。
+比較短的一批可以補到 T，補的位置權重 0、真的位置乘 T / L（causal attention：後面補的不影響前面），
+loss 和 gradient 都和長度 L 的那批一樣（`test_padding_with_zero_weight_is_the_short_batch`）。
+
+| 檔案 | 做什麼 |
+|---|---|
+| `numpy_grad_compiler/autodiff.py` | `backward(ir)`：在 forward IR 後面接上 backward 節點，規則就是 numpy-grad 每個 op 的 `_backward`，累加順序照 numpy-grad 的 `Tensor._topo`；每個 backward op 都有 NumPy 參考實作（同樣的式子、同樣的順序） |
+| `numpy_grad_compiler/train_device.py` | 整個訓練步驟在一個 OpenCL 裝置上（見下面） |
+| `numpy_grad_compiler/training.py` | `TrainGraph`、CPU 參考 trainer（IR + numpy-grad 自己的 `clip_grad_norm_`、`nn.AdamW`）、GPU trainer |
+| `benchmarks/train_gpu.py` | tokens/s、每個 kernel 的時間 → `timings.json`（bundle-format.md 附錄 A，`"device": "gpu"`） |
+| `benchmarks/train_compare.py` | 同樣的 init、同樣的 batch、同樣的步數：compiler GPU vs numpy-grad（CPU / OpenCL） |
+| `benchmarks/gpu_session.py`, `gpu_run.py` | 共用 GPU 的規矩：`D:/gpu-train.lock`、09:00–18:30、每次 ≤ 20 分、間隔 ≥ 5 分、95 °C 停 |
+
+**train_device.py 怎麼排**（計畫一次，之後每步只 enqueue）：
+- **view**：reshape / transpose 不跑 kernel；值是「buffer + 索引函式」，GEMM 的運算元和逐元素 kernel 的輸入直接用索引函式讀，
+  所以拆/合 head、`k^T`、matmul backward 的 swapaxes 都不複製。
+- **GEMM**：`matmul`、`matmul_nt`（`g @ b^T`）、`matmul_tn`（`a^T @ g`）是同一個 kernel（64×64 tile、每個 work-item 4×4，
+  或 16×16）。`unbroadcast(matmul_tn(x, g))`（權重的 gradient 要對 batch 加總）是一個 GEMM，reduction 跑過 batch × 列；
+  work-group 太少時 split-K（`d logits @ E`：M=512、N=128、K=5715）。
+- **融合**：forward 的逐元素鏈（scale + causal mask、SwiGLU）照 v0.1 放進 GEMM 的 epilogue；一個值被好幾個 matmul 用時，
+  它的 gradient 是幾個乘積的和（`gq Wq^T + gk Wk^T + gv Wv^T`），只透過加法到結果的乘積共用一個 accumulator，
+  一個 GEMM 算完；形狀一樣、互不相依的 GEMM（Q/K/V、四層的權重 gradient）一次 launch。每步 195 → 154 個 kernel。
+- **列**：layer_norm（順便把每列的 mean/rstd 存起來給 backward）、softmax、兩個的 backward、cross_entropy 和它的 backward
+  （5715 個 logits 一個 work-group）。embedding 的 gradient：host 把位置照 token 穩定排序（和 `np.add.at` 同順序），每個輸出元素加自己的列。
+- **AdamW**：參數、gradient、m、v 各是**一個** buffer（每個參數是對齊的 sub-buffer），所以 grad norm 兩個 kernel、
+  clip + AdamW 一個 kernel，不管有幾個參數。式子和 float32 常數照 numpy-grad 的 `AdamW.step`：同樣的 gradient 進來，出來的 bits 一樣。
+- **I/O**：這個驅動（AMD APP 3652，Windows）任何從 host 指標的複製（連 non-blocking、連 pinned）都會等 queue 空，
+  把 host 和 GPU 變成一前一後。所以每步要上傳的（ids、targets、權重、embedding 的排序）放在**一個** device buffer，
+  從 3 個輪流、一直 map 著的 pinned staging buffer 用 device 端的複製上去；loss 和 grad norm 用 device 端的複製寫進 GPU 上的環，
+  `losses()` 時才讀。每步 6.7 → 5.8 ms。
+
+### 誤差標準和測試（`tests/test_autodiff.py`）
+
+| | 標準 | 量到的 |
+|---|---|---|
+| CPU：每個 op 的 backward（27 種，float32 和 float64）、整個 nami-lm 形狀的 40 個 gradient | 和 numpy-grad `loss.backward()` **逐 bit 相同** | 相同 |
+| CPU：N 步（IR backward + numpy-grad 的 clip / AdamW）vs numpy-grad 自己的 loop | loss 和參數**逐 bit 相同** | 相同（5 步） |
+| GPU：每個 op 的 gradient、nami-lm 形狀（B 8 × T 64）的 40 個 gradient | max \|gpu − cpu\| ≤ 1e-4 × max \|cpu\|（每個 gradient） | **5.6e-6** |
+| GPU：fused clip + AdamW kernel | 給一樣的 gradient，參數**逐 bit 相同** | 相同（3 步） |
+| GPU：grad norm | 相對 1e-5 | 通過 |
+| GPU：30 步 loss 曲線 | 每步相對差 < 1e-3 | **2.0e-4** |
+
+GEMM 的加總順序和 OpenBLAS 不同（見 v0.1 的誤差標準），所以 GPU 只能「float32 捨入的範圍內」，不是逐 bit。
+
+### 數字（2026-12-19，i7-4770K + RX 6600 XT（gfx1032），GPU 和另一個 worker 輪流用）
+
+nami-lm 的形狀：vocab 5715（runs/best 的詞表）、d 128、d_ff 256、8 heads、4 層、1.1M 參數、T 64；
+資料是 nami-lm 的 `data/tinystories_zh/stories_zh_tw.jsonl`（11.06M 字），每 65 個 token 一個視窗。
+每步：forward + backward + clip 0.5 + AdamW（wd 0.02），tokens/s 算每步 B×T 個被預測的 token。
+
+| | ms / 步 | tokens/s | 22M 字一遍 |
+|---|---|---|---|
+| numpy-grad eager（CPU） | 266 | 1.9k | 3.2 小時 |
+| numpy-grad 自己的 OpenCL trainer（nami-lm `NAMI_DEVICE=cl`） | 16.8 | 30.5k | 12.0 分 |
+| **這裡 v1，B 8**（nami-lm 的 batch） | **5.81** | **88.1k** | **4.2 分** |
+| 這裡 v1，B 32 | 16.1 | 126.9k | 2.9 分 |
+
+B 8 一步：GPU 上 154 個 kernel 共約 3.9–4.3 ms（logits GEMM forward 0.27 ms、backward 0.22 + 0.19 ms、AdamW 0.13 ms），
+host enqueue 1.2 ms。（字 ≈ token：詞表是字級的，英文字母串和數字串才合成一個 token。）
+
+**同樣的步數比 loss**（同樣的 init（GPTMini 的 Xavier）、同樣的 batch，B 8、lr 2e-3 前 100 步線性 warmup，1000 步）：
+
+| | 時間 | loss 最後 50 步平均 | held-out（64 個沒訓練過的視窗） |
+|---|---|---|---|
+| numpy-grad（CPU，參考） | 266 s | 4.4544 | 4.4947 |
+| **這裡 v1 GPU** | 6.8 s（含編譯和 trace） | **4.4552** | 4.5000 |
+| numpy-grad OpenCL | 17.1 s | 4.4558 | 4.5081 |
+
+每步 loss 和 numpy-grad 的差：第 1–100 步最多 7.0e-6，到第 300 步最多 4.9e-4；之後 float32 的小差異慢慢放大
+（訓練是混沌的），單步最多差 0.054，但最後 100 步的平均只差 0.003（4.4767 vs 4.4800）。numpy-grad 自己的 OpenCL
+trainer 也一樣：前 100 步最多 1.5e-5、單步最多 0.11、平均差 0.003（而且它跑兩次結果不一樣：4.4610 / 4.4558）。
+
+```bash
+python benchmarks/train_gpu.py --model-dir <nami-lm>/runs/best \
+    --data <nami-lm>/data/tinystories_zh/stories_zh_tw.jsonl --batch 8 32 --ng-cl-steps 100 --out runs/v1
+python benchmarks/train_compare.py run --impl compiler-gpu --steps 1000 --model-dir ... --data ... --out gpu.json
+python benchmarks/train_compare.py compare ng.json gpu.json
+NGC_TEST_OPENCL=1 python -m unittest tests.test_autodiff
+```
+
+還沒做的：layer_norm 有 beta、cross_entropy 的 `reduction="mean"`、dropout（p > 0）在 GPU trainer 上會拒絕
+（CPU 參考都支援，除了 dropout）；checkpoint 存檔（`gpu.param_values()` 拿得到參數）；nami-lm 的長度分桶
+（每種長度一張圖，或照上面補到 64）。

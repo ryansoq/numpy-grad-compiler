@@ -7,6 +7,7 @@ import warnings
 import numpy as np
 
 from numpy_grad_compiler import compile_graph, trace
+from numpy_grad_compiler.autodiff import BWD_ELEMENTWISE
 from numpy_grad_compiler.fuse import ELEMENTWISE
 from numpy_grad_compiler.opencl import opencl_available, opencl_source
 from numpy_grad_compiler.runtime import run
@@ -79,7 +80,7 @@ class TestFusedNumpy(F32):
             "silu": lambda t, y: t.silu(), "sqrt": lambda t, y: (t * t).sqrt(),
             "masked_fill": lambda t, y: t.masked_fill(mask, -1e9),
         }
-        self.assertEqual(set(bodies), ELEMENTWISE)
+        self.assertEqual(set(bodies), ELEMENTWISE - BWD_ELEMENTWISE)   # backward ops: test_autodiff
         for op, body in bodies.items():
             with self.subTest(op=op):
                 x, y = Tensor(self.randn(5, 7)), Tensor(self.randn(7))   # y broadcasts
