@@ -27,7 +27,7 @@ import numpy as np
 from ._ng import ng
 from .autodiff import backward, run_reference
 from .fuse import fuse
-from .trace import named_params, trace
+from .trace import dropout_masks, named_params, trace
 from .validate import validate
 
 Tensor = ng.Tensor
@@ -45,19 +45,30 @@ def weighted_lm_loss(logits, targets, w):
 class TrainGraph:
     """The training IR of `model` for (batch, seq) token ids."""
 
-    def __init__(self, model, batch, seq, vocab=None, dtype=np.float32):
+    def __init__(self, model, batch, seq, vocab=None, dtype=np.float32, unweighted=False):
+        """unweighted: a 4th input u (B, T) and a second output sum(u * CE),
+        e.g. the plain mean CE for logging with u = 1 / n on the real tokens
+        (no gradient; the GPU trainer tracks it per step without a download).
+        Dropout in the model becomes extra inputs after these (its masks,
+        see trace.dropout_masks); the trainers draw them each step."""
         self.model = model
         prev = ng.set_default_dtype(dtype)
         try:
             ids = np.zeros((batch, seq), np.int64)
             tg = np.zeros((batch, seq), np.int64)
             w = Tensor(np.ones((batch, seq), dtype))
+            ex = [Tensor(np.ones((batch, seq), dtype))] if unweighted else []
 
-            def step(ids, tg, w):
-                return weighted_lm_loss(model(ids), tg, w)
-            self.graph = trace(step, [ids, tg, w], params=model)
+            def step(ids, tg, w, u=None):
+                if u is None:
+                    return weighted_lm_loss(model(ids), tg, w)
+                per_tok = ng.ops.cross_entropy_loss(model(ids), tg, reduction="none")
+                return (per_tok * w).mean(), (per_tok * u).sum()
+            self.graph = trace(step, [ids, tg, w] + ex, params=model)
         finally:
             ng.set_default_dtype(prev)
+        self.n_inputs = 4 if unweighted else 3
+        self.unweighted_id = self.graph.ir["outputs"][1] if unweighted else None
         validate(self.graph.ir)
         named = named_params(model)
         by_obj = {id(t): n for n, t in named.items()}
@@ -71,19 +82,35 @@ class TrainGraph:
         validate(self.fused)
         self.batch, self.seq = batch, seq
 
-    def grads(self, ids, targets, w, values=None):
+    def inputs(self, ids, targets, w, *extra, rng=None):
+        """The graph's inputs: the given ones, then fresh dropout masks."""
+        ins = [ids, targets, w, *extra]
+        if len(ins) != self.n_inputs:
+            raise ValueError(f"graph takes {self.n_inputs} inputs (+ dropout masks), got {len(ins)}")
+        return ins + dropout_masks(self.ir, rng)
+
+    def grads(self, ids, targets, w, values=None, masks=None):
         """(loss, {param: grad}) on the CPU from the training IR."""
-        out = run_reference(self.fused, values or self.graph.values, [ids, targets, w])
+        ins = [ids, targets, w] + (masks if masks is not None else dropout_masks(self.ir))
+        out = run_reference(self.fused, values or self.graph.values, ins)
         return float(out[0]), dict(zip(self.param_order, out[1:]))
 
     def cpu_trainer(self, **hp):
         return CPUTrainer(self, **hp)
 
-    def gpu_trainer(self, backend=None, profile=False, **hp):
+    def gpu_trainer(self, backend=None, profile=False, share=None, **hp):
+        """share: a GPUTrainer of another TrainGraph of the same model (other
+        batch / seq): one set of weights and one AdamW state for both."""
         from .opencl import OpenCLBackend
         from .train_device import TrainStep
-        return GPUTrainer(TrainStep(backend or OpenCLBackend(), self.fused, self.graph.values,
-                                    self.param_order, profile=profile, **_device_hp(hp)))
+        if share is not None:
+            backend = backend or share.backend
+        backend = backend or OpenCLBackend()
+        track = [self.unweighted_id] if self.unweighted_id else []
+        return GPUTrainer(TrainStep(backend, self.fused, self.graph.values,
+                                    self.param_order, profile=profile,
+                                    share=share.dev if share is not None else None,
+                                    track=track, **_device_hp(hp)), self, backend)
 
 
 def _device_hp(hp):
@@ -109,10 +136,10 @@ class CPUTrainer:
         self.max_norm = max_norm
         self.loss_log = []
 
-    def step(self, ids, targets, w, lr=None):
+    def step(self, ids, targets, w, lr=None, masks=None):
         values = dict(self.tg.graph.values)
         values.update({p: t.data for p, t in self.params.items()})
-        loss, grads = self.tg.grads(ids, targets, w, values)
+        loss, grads = self.tg.grads(ids, targets, w, values, masks)
         for p, t in self.params.items():
             t.grad = grads[p]
         if self.max_norm is not None:
@@ -128,14 +155,23 @@ class CPUTrainer:
 
 
 class GPUTrainer:
-    def __init__(self, dev):
-        self.dev = dev
+    def __init__(self, dev, tg=None, backend=None):
+        self.dev, self.tg, self.backend = dev, tg, backend
 
-    def step(self, ids, targets, w, lr=None):
-        self.dev.step([ids, targets, w], lr)
+    def step(self, ids, targets, w, *extra, lr=None, masks=None):
+        if self.tg is None:
+            ins = [ids, targets, w, *extra] + list(masks or [])
+        elif masks is None:
+            ins = self.tg.inputs(ids, targets, w, *extra)
+        else:
+            ins = [ids, targets, w, *extra] + list(masks)
+        self.dev.step(ins, lr)
 
     def losses(self):
         return self.dev.losses()
+
+    def tracked(self):
+        return self.dev.tracked()
 
     def param_values(self):
         return self.dev.params()

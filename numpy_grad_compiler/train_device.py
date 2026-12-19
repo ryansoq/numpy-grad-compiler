@@ -317,10 +317,13 @@ def reduce_kernel(name, in_view, out_shape, red_dims, scale=None):
             f"    out[gid] = s{tail};\n}}\n")
 
 
-def layer_norm_fwd_kernel(name, rows, n, eps):
-    """device.layer_norm_kernel, plus mean and rstd per row into `stats`."""
+def layer_norm_fwd_kernel(name, rows, n, eps, beta=False):
+    """device.layer_norm_kernel, plus mean and rstd per row into `stats`.
+    beta: y = xhat * gamma + beta (numpy-grad: y = y + beta.data after)."""
+    bp = " __global const float* beta," if beta else ""
+    badd = " + beta[j]" if beta else ""
     return (f"__kernel void {name}(__global const float* in0, __global const float* gamma,"
-            " __global float* stats, __global float* out)\n{\n"
+            f"{bp} __global float* stats, __global float* out)\n{{\n"
             "    const int r = get_global_id(0);\n"
             f"    if (r >= {rows}) return;\n"
             f"    __global const float* x = in0 + r * {n};\n"
@@ -331,7 +334,7 @@ def layer_norm_fwd_kernel(name, rows, n, eps):
             + "\n"
             f"    const float rstd = 1.0f / sqrt(sum_c2 / {n}.0f + {_f(eps)});\n"
             "    stats[2 * r] = mu; stats[2 * r + 1] = rstd;\n"
-            f"    for (int j = 0; j < {n}; j++) y[j] = ((x[j] - mu) * rstd) * gamma[j];\n"
+            f"    for (int j = 0; j < {n}; j++) y[j] = ((x[j] - mu) * rstd) * gamma[j]{badd};\n"
             "}\n")
 
 
@@ -433,7 +436,7 @@ def cross_entropy_kernel(name, rows, V, reduction):
 
 def cross_entropy_grad_kernel(name, rows, V, reduction):
     """d logits = (softmax - onehot) * gout[r]  (reduction none)  or / rows * gout."""
-    scale = "gout[r]" if reduction == "none" else f"(gout[0] / {rows}.0f)"
+    # numpy-grad: g * gout (none), g / N * gout (mean)
     return (f"__kernel __attribute__((reqd_work_group_size({WG}, 1, 1)))\n"
             f"void {name}(__global const float* logits, __global const int* tg,"
             " __global const float* gout, __global float* out)\n{\n"
@@ -442,11 +445,10 @@ def cross_entropy_grad_kernel(name, rows, V, reduction):
             f"    __global float* y = out + (long)r * {V};\n"
             + _ROW_REDUCE % {"WG": WG, "V": V} +
             "    const int t = tg[r];\n"
-            f"    const float gs = {scale};\n"
             f"    for (int j = lid; j < {V}; j += {WG}) {{\n"
             "        float p = exp((x[j] - m) - lse);\n"
             "        if (j == t) p -= 1.0f;\n"
-            "        y[j] = p * gs;\n"
+            f"        y[j] = {'p * gout[r]' if reduction == 'none' else f'(p / {rows}.0f) * gout[0]'};\n"
             "    }\n"
             "}\n")
 
@@ -566,10 +568,15 @@ class TrainStep:
     weights (B,T) float] (any inputs work; int inputs feeding embedding_grad
     get their sorted index lists uploaded each step).
     param_order: param ids in the order the optimizer walks them (the flat
-    buffer layout; numpy-grad's clip sums the norms in this order)."""
+    buffer layout; numpy-grad's clip sums the norms in this order).
+    share: another TrainStep of the same model (e.g. another sequence length):
+    this one then uses its params, grads, AdamW m/v, step count and loss ring,
+    so steps of either graph train the same weights, as one optimizer.
+    track: scalar ids copied to a ring each step like the loss (tracked())."""
 
     def __init__(self, backend, ir, values, param_order=None, *, lr=1e-3, betas=(0.9, 0.999),
-                 eps=1e-8, weight_decay=0.0, max_norm=None, profile=False):
+                 eps=1e-8, weight_decay=0.0, max_norm=None, profile=False, share=None,
+                 track=()):
         self.cl = cl = backend.cl
         self.ctx = backend.ctx
         self.queue = (cl.CommandQueue(self.ctx, properties=cl.command_queue_properties
@@ -578,7 +585,11 @@ class TrainStep:
         self.values = with_consts(ir, values)
         self.lr, (self.b1, self.b2), self.eps, self.wd = lr, betas, eps, weight_decay
         self.max_norm = max_norm
-        self.t = 0
+        self.share = share
+        if share is not None and share.queue is not self.queue:
+            raise ValueError("share: both TrainSteps must use the same queue")
+        self.state = share.state if share is not None else {"t": 0, "read_t": 0}
+        self.track = list(track)
         self.grads = ir["grads"]
         self.param_order = list(param_order or [p["id"] for p in ir["params"]])
         self.shapes = {d["id"]: list(d["shape"]) for k in ("inputs", "params", "consts")
@@ -600,6 +611,14 @@ class TrainStep:
         self._plan()
         self._build()
 
+    @property
+    def t(self):
+        return self.state["t"]
+
+    @t.setter
+    def t(self, v):
+        self.state["t"] = v
+
     # ------------------------------------------------------------ memory
     def _flat(self):
         """One buffer each for params, grads, m, v; each param a sub-buffer."""
@@ -610,6 +629,15 @@ class TrainStep:
             self.offsets[p] = off
             off += _round_up(max(1, math.prod(self.shapes[p])), align)
         self.n_flat = off
+        sh = self.share
+        if sh is not None:
+            if (sh.param_order != self.param_order or sh.offsets != self.offsets
+                    or any(sh.shapes[p] != self.shapes[p] for p in self.param_order)):
+                raise ValueError("share: a different model (params, order or shapes)")
+            self.P, self.G, self.M, self.V = sh.P, sh.G, sh.M, sh.V
+            self.part, self.scale, self.nparts = sh.part, sh.scale, sh.nparts
+            self._subbuffers()
+            return
         flat = np.zeros(off, np.float32)
         for p in self.param_order:
             a = np.asarray(self.values[p], np.float32).ravel()
@@ -620,6 +648,13 @@ class TrainStep:
         self.G = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=zeros)
         self.M = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=zeros)
         self.V = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=zeros)
+        self.nparts = 64
+        self.part = cl.Buffer(self.ctx, mf.READ_WRITE, self.nparts * 4)
+        self.scale = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR,
+                               hostbuf=np.ones(2, np.float32))
+        self._subbuffers()
+
+    def _subbuffers(self):
         for p in self.param_order:
             nb = max(1, math.prod(self.shapes[p])) * 4
             self.bufs[p] = self.P.get_sub_region(self.offsets[p] * 4, nb)
@@ -629,10 +664,6 @@ class TrainStep:
             gid = self.grads[p]
             nb = max(1, math.prod(self.shapes[p])) * 4
             self.grad_slot[gid] = ("G:" + p, self.G.get_sub_region(self.offsets[p] * 4, nb))
-        self.nparts = 64
-        self.part = cl.Buffer(self.ctx, mf.READ_WRITE, self.nparts * 4)
-        self.scale = cl.Buffer(self.ctx, mf.READ_WRITE | mf.COPY_HOST_PTR,
-                               hostbuf=np.ones(2, np.float32))
 
     def _alloc(self, i, n=None, nbytes=4):
         """Output buffer for IR id i (a gradient lands in its flat slot)."""
@@ -830,6 +861,9 @@ class TrainStep:
                 self._step(nm, src, (_round_up(n, 64),), (64,), [v.base, name], [gid],
                            kind="copy")
         self.loss_id = ir["outputs"][0]
+        for i in self.track:
+            if self.shapes[i] not in ([], [1]) or not self.view(i).contiguous:
+                raise ValueError(f"track: {i} is not a planned scalar")
 
     def _node(self, node):
         op, ins, nid = node["op"], node["in"], node["id"]
@@ -862,16 +896,16 @@ class TrainStep:
             return
         if op == "layer_norm":
             x, gamma = ins[0], ins[1]
-            if len(ins) == 3:
-                raise NotImplementedError("layer_norm with beta on the device trainer")
+            beta = [self.contiguous(ins[2])] if len(ins) == 3 else []
             rows, d = n // shape[-1], shape[-1]
             eps = node.get("attr", {}).get("eps", 1e-5)
             stats = self._alloc("stats:" + nid, n=2 * rows)
             self.ln_stats[(x, eps)] = stats
             nm = self._name(nid, "layer_norm")
             out = self._alloc(nid)
-            self._step(nm, layer_norm_fwd_kernel(nm, rows, d, eps), (_round_up(rows, 64),), (64,),
-                       [self.contiguous(x), self.contiguous(gamma), stats, out], [nid])
+            self._step(nm, layer_norm_fwd_kernel(nm, rows, d, eps, beta=bool(beta)),
+                       (_round_up(rows, 64),), (64,),
+                       [self.contiguous(x), self.contiguous(gamma)] + beta + [stats, out], [nid])
             return
         if op == "layer_norm_grad":
             g, x, gamma = ins
@@ -912,13 +946,16 @@ class TrainStep:
             rows = math.prod(self.shapes[ins[0]]) // V
             red = node.get("attr", {}).get("reduction", "mean")
             nm = self._name(nid, "cross_entropy")
-            if red != "none":
-                raise NotImplementedError("cross_entropy reduction='mean' on the device trainer")
             if any(d_["id"] == ins[1] for d_ in self.ir["inputs"]):
                 self.checks.append((ins[1], V))
             out = self._alloc(nid)
+            rowbuf = out if red == "none" else self._alloc("rows:" + nid, n=rows)
             self._step(nm, cross_entropy_kernel(nm, rows, V, red), (rows * WG,), (WG,),
-                       [self.contiguous(ins[0]), self.contiguous(ins[1]), out], [nid])
+                       [self.contiguous(ins[0]), self.contiguous(ins[1]), rowbuf], [nid])
+            if red != "none":           # reduction="mean": row_loss.mean()
+                nm2 = self._name(nid, "ce_mean")
+                self._step(nm2, reduce_kernel(nm2, View(rowbuf, [rows]), [], [0], rows),
+                           (64,), (64,), [rowbuf, out], [nid])
             return
         if op == "cross_entropy_grad":
             lg, tg, gout = ins
@@ -1002,8 +1039,16 @@ class TrainStep:
             self.staging.append((b, m))
             self.stage_views.append(views)
         self.n_step = 0
-        self.loss_dev = cl.Buffer(self.ctx, mf.READ_WRITE, self.LOG * 4)
-        self.norm_dev = cl.Buffer(self.ctx, mf.READ_WRITE, self.LOG * 4)
+        if self.share is not None:
+            self.loss_dev, self.norm_dev = self.share.loss_dev, self.share.norm_dev
+            self.track_dev = self.share.track_dev
+            if len(self.track) != len(self.share.track):
+                raise ValueError("share: track the same number of values")
+        else:
+            self.loss_dev = cl.Buffer(self.ctx, mf.READ_WRITE, self.LOG * 4)
+            self.norm_dev = cl.Buffer(self.ctx, mf.READ_WRITE, self.LOG * 4)
+            self.track_dev = (cl.Buffer(self.ctx, mf.READ_WRITE, len(self.track) * self.LOG * 4)
+                              if self.track else None)
 
     def _stats(self, x, eps):
         if (x, eps) in self.ln_stats:
@@ -1241,6 +1286,9 @@ class TrainStep:
         ring = (self.t % self.LOG) * 4             # device-side copies only: never waits
         cl.enqueue_copy(q, self.loss_dev, self.bufs[self.view(self.loss_id).base],
                         byte_count=4, dst_offset=ring)
+        for k, i in enumerate(self.track):
+            cl.enqueue_copy(q, self.track_dev, self.bufs[self.view(i).base],
+                            byte_count=4, dst_offset=k * self.LOG * 4 + ring)
         self.update(lr, events)
         cl.enqueue_copy(q, self.norm_dev, self.scale, byte_count=4, src_offset=4, dst_offset=ring)
 
@@ -1267,11 +1315,22 @@ class TrainStep:
     def losses(self):
         """Losses of the steps since the last call (waits for the queue). Call
         it at least every LOG steps: the device keeps the last LOG."""
-        n, start = self.t, getattr(self, "_read_t", 0)
-        self._read_t = n
+        n, start = self.t, self.state["read_t"]
+        self.state["read_t"] = n
         start = max(start, n - self.LOG)
         ring = self._ring(self.loss_dev)
-        return [float(ring[i % self.LOG]) for i in range(start, n)]
+        out = [float(ring[i % self.LOG]) for i in range(start, n)]
+        if self.track_dev is not None:
+            a = np.empty(len(self.track) * self.LOG, np.float32)
+            self.cl.enqueue_copy(self.queue, a, self.track_dev)
+            self.state["tracked"] = [[float(a[k * self.LOG + i % self.LOG])
+                                      for k in range(len(self.track))] for i in range(start, n)]
+        return out
+
+    def tracked(self):
+        """The tracked values of the steps the last losses() call returned:
+        [[value per track id] per step] (shared TrainSteps: all their steps)."""
+        return self.state.get("tracked", [])
 
     def grad_norms(self):
         """Pre-clip global grad norm of the last step."""

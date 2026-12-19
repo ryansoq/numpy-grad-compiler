@@ -14,6 +14,7 @@ import unittest
 import numpy as np
 
 from numpy_grad_compiler import trace
+from numpy_grad_compiler.trace import dropout_masks, named_params
 from numpy_grad_compiler._ng import ng
 from numpy_grad_compiler.autodiff import backward, numpy_grad_topo, run_reference
 from numpy_grad_compiler.fuse import fuse
@@ -81,6 +82,21 @@ def op_cases():
          {"a": f(3, 4)}, f(1)),
     ]
     return cases
+
+
+def dropout_cases():
+    """Like op_cases, with dropout (numpy-grad draws its mask from np.random)."""
+    r = _rng(2)
+    f = lambda *s: r.standard_normal(s)
+    R, R234 = f(3, 4), f(2, 3, 4)
+    return [
+        ("dropout", lambda x, P: (ng.ops.dropout(P["a"], 0.3) * R).sum(), {"a": f(3, 4)}, f(1)),
+        ("dropout_twice_mlp", lambda x, P: (ng.ops.dropout(
+            ng.ops.dropout(x @ P["W"], 0.5).gelu() @ P["V"], 0.1) * R234).sum(),
+         {"W": f(5, 6), "V": f(6, 4)}, f(2, 3, 5)),
+        ("dropout_module", lambda x, P: (ng.nn.Dropout(0.25)(ng.ops.layer_norm(x, P["g"], P["b"]))
+                                         * R234).sum(), {"g": f(4), "b": f(4)}, f(2, 3, 4)),
+    ]
 
 
 def _numpy_grad(fn, params, x, dtype):
@@ -199,11 +215,38 @@ class TestBackwardCPU(unittest.TestCase):
         for p in g1:
             np.testing.assert_allclose(g2[p], g1[p], rtol=1e-4, atol=1e-5 * np.abs(g1[p]).max())
 
-    def test_dropout_and_unknown_ops_are_refused(self):
+    def test_raw_dropout_node_is_refused(self):
+        """trace() turns dropout(p > 0) into mul(x, mask input); a hand-written
+        dropout node with p > 0 has no mask, so it has no backward."""
         x = Tensor(np.ones((2, 2)), requires_grad=True)
         g = trace(lambda: ng.ops.dropout(x, 0.5).sum(), [], params={"x": x})
+        n = next(n for n in g.ir["nodes"] if n.get("from") == "dropout")
+        ir = dict(g.ir, nodes=[dict(n, op="dropout", **{"in": n["in"][:1], "attr": {"p": 0.5}})
+                               if m is n else m for m in g.ir["nodes"]])
         with self.assertRaises(NotImplementedError):
-            backward(g.ir)
+            backward(ir)
+
+    def test_dropout_seeded_mask_is_bitwise_numpy_grad(self):
+        """dropout's mask is a graph input drawn like numpy-grad draws it: same
+        seed, same masks, same loss and gradients bit for bit."""
+        for dtype in (np.float64, np.float32):
+            for name, fn, params, x in dropout_cases():
+                with self.subTest(op=name, dtype=dtype.__name__):
+                    np.random.seed(11)
+                    g = _traced(fn, params, x, dtype)
+                    masks = g.ir["inputs"][1:]
+                    self.assertTrue(masks and all(d["role"] == "dropout_mask" for d in masks))
+                    tr = backward(g.ir)
+                    validate(tr)
+                    for seed in (11, 12):
+                        np.random.seed(seed)
+                        P, loss = _numpy_grad(fn, params, x, dtype)
+                        m = dropout_masks(g.ir, np.random.RandomState(seed))
+                        for ir in (tr, fuse(tr)):
+                            out = run_reference(ir, g.values, [np.asarray(x, dtype)] + m)
+                            self.assertEqual(float(out[0]), loss)
+                            for p, gv in zip([d["id"] for d in g.ir["params"]], out[1:]):
+                                np.testing.assert_array_equal(gv, P[p].grad, err_msg=p)
 
 
 class TestPlannerRules(unittest.TestCase):
@@ -239,16 +282,16 @@ class TestTrainOpenCL(unittest.TestCase):
 
     def test_every_op_grad_on_device(self):
         from numpy_grad_compiler.train_device import TrainStep
-        skip = {"layer_norm_beta", "cross_entropy_mean"}       # not in the device trainer (yet)
-        for name, fn, params, x in op_cases():
-            if name in skip:
-                continue
+        cases = [c + (False,) for c in op_cases()] + [c + (True,) for c in dropout_cases()]
+        for name, fn, params, x, drop in cases:
             with self.subTest(op=name):
+                np.random.seed(11)
                 g = _traced(fn, params, x, np.float32)
                 tr = fuse(backward(g.ir))
-                ref = run_reference(tr, g.values, [np.asarray(x, np.float32)])
+                m = dropout_masks(g.ir, np.random.RandomState(5)) if drop else []
+                ref = run_reference(tr, g.values, [np.asarray(x, np.float32)] + m)
                 ts = TrainStep(self.backend, tr, g.values)
-                ts.forward_backward([x])
+                ts.forward_backward([x] + m)
                 got = ts.gradients()
                 self.assertAlmostEqual(float(ts.read(ts.loss_id)), float(ref[0]),
                                        delta=1e-5 * max(1, abs(float(ref[0]))))
@@ -349,6 +392,54 @@ class TestTrainOpenCL(unittest.TestCase):
               f"{got[0]:.4f} -> {got[-1]:.4f} (gpu), max rel diff {rel.max():.2e}")
         self.assertLess(ref[-1], ref[0] - 0.5)
         self.assertLess(rel.max(), LOSS_TOL)
+
+    def test_shared_padded_graphs_train_like_numpy_grad(self):
+        """nami_train's step: batches of several lengths and sizes, each padded
+        to one of two graphs that share weights and AdamW state, vs numpy-grad's
+        own loop on the unpadded batches (train.py's weighted_lm_loss). Also the
+        tracked unweighted mean CE."""
+        from numpy_grad_compiler.nami_train import pad_batch
+        V, N = 300, 24
+        model, _ = nami_shaped(batch=8, max_seq_len=16, vocab_size=V, num_layers=2)
+        hp = dict(lr=3e-3, weight_decay=0.02, max_norm=0.5)
+        g8, g16 = TrainGraph(model, 8, 8, unweighted=True), TrainGraph(model, 8, 16, unweighted=True)
+        t8 = g8.gpu_trainer(backend=self.backend, **hp)
+        t16 = g16.gpu_trainer(share=t8, **hp)
+        prev = ng.set_default_dtype(np.float32)
+        try:
+            ref_model, _ = nami_shaped(batch=8, max_seq_len=16, vocab_size=V, num_layers=2)
+            opt = ng.nn.AdamW(ref_model.parameters(), lr=hp["lr"], weight_decay=0.02)
+            r = _rng(4)
+            ref, ref_u = [], []
+            for k in range(N):
+                L, b = int(r.integers(3, 17)), int(r.integers(1, 9))
+                seqs = [(list(r.integers(0, 60, L)), float(r.choice([1.0, 3.0]))) for _ in range(b)]
+                ids = np.array([s[:-1] for s, _ in seqs]); tgt = np.array([s[1:] for s, _ in seqs])
+                w = np.repeat(np.array([x for _, x in seqs], np.float32)[:, None], L - 1, 1)
+                opt.zero_grad()
+                per_tok = ng.ops.cross_entropy_loss(ref_model(ids), tgt, reduction="none")
+                loss = (per_tok * Tensor(w)).mean()
+                loss.backward()
+                ng.nn.clip_grad_norm_(ref_model.parameters(), 0.5)
+                opt.step()
+                ref.append(float(loss.data)); ref_u.append(float(per_tok.data.mean()))
+                tr = t8 if L - 1 <= 8 else t16
+                tr.step(*pad_batch(seqs, 8 if L - 1 <= 8 else 16))
+        finally:
+            ng.set_default_dtype(prev)
+        got = np.array(t8.losses())
+        got_u = np.array([v[0] for v in t8.tracked()])
+        self.assertEqual(len(got), N)
+        rel = np.abs(got - ref) / np.array(ref)
+        rel_u = np.abs(got_u - ref_u) / np.array(ref_u)
+        print(f"\n  shared T8/T16 graphs, {N} steps: loss {ref[0]:.4f} -> {ref[-1]:.4f}, "
+              f"max rel diff {rel.max():.2e} (loss), {rel_u.max():.2e} (unweighted)")
+        self.assertLess(rel.max(), LOSS_TOL)
+        self.assertLess(rel_u.max(), LOSS_TOL)
+        named = named_params(ref_model)
+        for n, v in t16.param_values().items():
+            ref_v = named[n].data
+            self.assertLessEqual(np.abs(v - ref_v).max(), 1e-3 * np.abs(ref_v).max(), n)
 
 
 if __name__ == "__main__":

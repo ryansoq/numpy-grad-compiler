@@ -35,7 +35,7 @@ def main():
     if cur:
         cmds.append(cur)
     rc = 0
-    with GpuSession("numpy-grad-compiler v1 worker (task_aa38d80330a6): gpu_run.py",
+    with GpuSession(os.environ.get("NGC_WORKER", "numpy-grad-compiler worker") + ": gpu_run.py",
                     minutes=minutes) as s:
         env = dict(os.environ, NGC_GPU_LOCK_HELD="1")
         for c in cmds:

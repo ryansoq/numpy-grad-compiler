@@ -130,6 +130,7 @@ class _Recorder:
         self.ids = {}          # id(python object) -> IR id
         self.keep = []         # hold every object we gave an id, so id() is never reused
         self.param_names = {id(t): name for name, t in params.items()}
+        self.dropout_inputs = []   # the traced call's dropout masks (extra inputs)
         self.depth = 0         # >0 while inside an op (ops never call ops today; just in case)
 
     def _name(self, obj, ir_id):
@@ -191,6 +192,46 @@ class _Recorder:
         self.ir["nodes"].append(node)
         self._name(out, node["id"])
 
+    def record_dropout(self, sig, args, kwargs, out, state):
+        """dropout(x, p > 0) -> mul(x, keep) with `keep` a new graph input
+        (role "dropout_mask"): the mask is random, so each step passes its own
+        (dropout_masks). We redraw the traced call's mask from the RNG state
+        it started from, so the trace's own numbers are unchanged."""
+        bound = sig.bind(*args, **kwargs)
+        x, p = bound.arguments["a"], float(bound.arguments["p"])
+        rng = np.random.RandomState()
+        rng.set_state(state)
+        keep = dropout_keep(x.data.shape, p, x.data.dtype, rng)
+        mid = f"x{len(self.ir['inputs'])}"
+        d = self._desc(mid, keep)
+        d.update(role="dropout_mask", p=p)
+        self.ir["inputs"].append(d)
+        self.keep.append(keep)
+        self.dropout_inputs.append(keep)
+        node = {"id": f"t{len(self.ir['nodes']) + 1}", "op": "mul",
+                "in": [self.tensor_id(x), mid], "shape": list(out.shape),
+                "from": "dropout"}
+        self.ir["nodes"].append(node)
+        self._name(out, node["id"])
+
+
+def dropout_keep(shape, p, dtype, rng=None):
+    """numpy-grad's dropout mask, expression for expression (ops.dropout):
+    (random_sample(shape) >= p) as dtype, divided by (1 - p). rng: np.random
+    (the global stream numpy-grad draws from) or a np.random.RandomState."""
+    rng = np.random if rng is None else rng
+    keep = (rng.random_sample(tuple(shape)) >= p).astype(dtype)
+    keep /= (1.0 - p)
+    return keep
+
+
+def dropout_masks(ir, rng=None):
+    """One keep mask per dropout of `ir`, drawn in trace order from `rng`
+    (default the global np.random, as numpy-grad's forward draws them).
+    Pass them after the other inputs."""
+    return [dropout_keep(d["shape"], d["p"], d["dtype"], rng)
+            for d in ir["inputs"] if d.get("role") == "dropout_mask"]
+
 
 def trace(fn, example_inputs, params=None) -> Graph:
     """Run fn(*example_inputs) once (eager) and return its Graph.
@@ -216,11 +257,15 @@ def trace(fn, example_inputs, params=None) -> Graph:
             if rec.depth:
                 return real(*args, **kwargs)
             rec.depth += 1
+            state = np.random.get_state() if op == "dropout" else None
             try:
                 out = real(*args, **kwargs)
             finally:
                 rec.depth -= 1
             if any(out is a for a in args):    # e.g. dropout(p=0) returns its input
+                return out
+            if op == "dropout":
+                rec.record_dropout(sig, args, kwargs, out, state)
                 return out
             rec.record(op, sig, args, kwargs, out)
             return out
@@ -236,4 +281,6 @@ def trace(fn, example_inputs, params=None) -> Graph:
 
     outs = list(result) if isinstance(result, (tuple, list)) else [result]
     rec.ir["outputs"] = [rec.tensor_id(t) for t in outs]
-    return Graph(rec.ir, rec.values, [np.array(t.data) for t in outs])
+    g = Graph(rec.ir, rec.values, [np.array(t.data) for t in outs])
+    g.dropout_inputs = rec.dropout_inputs
+    return g

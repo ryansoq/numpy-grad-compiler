@@ -36,7 +36,10 @@ like forward elementwise ops.
 
 Only values that depend on a `wrt` id get a gradient (numpy-grad also computes
 gradients of constants and throws them away; that does not change any bits).
-dropout (p > 0) is not supported: its mask is random at trace time.
+dropout (p > 0): trace() records it as mul(x, keep) with `keep` an extra graph
+input (role "dropout_mask"; trace.dropout_masks draws it the way numpy-grad
+does), so its backward is mul's: g * keep, numpy-grad's closure. A raw
+dropout node with p > 0 (no mask) is refused.
 """
 
 from __future__ import annotations
