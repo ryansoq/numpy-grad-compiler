@@ -3,12 +3,18 @@
 The device keeps the last TrainStep.LOG (4096) step losses in a ring; an
 epoch with more steps than that used to crash at the end of epoch 0 with
 "tracked 4096 losses for 8374 steps" (the nami-lm stage-0 corpus). FakeRing
-copies TrainStep.losses()/tracked()'s ring semantics on the host."""
+copies TrainStep.losses()/tracked()'s ring semantics on the host.
+
+nami_train hands EpochLosses a training.GPUTrainer (the wrapper returned by
+TrainGraph.gpu_trainer), not a TrainStep: the 2026-12-21 nightly crashed with
+"'GPUTrainer' object has no attribute 'LOG'" because these tests only ever
+passed the TrainStep-like FakeRing. So the tests go through the real wrapper."""
 
 import unittest
 
 from numpy_grad_compiler.nami_train import EpochLosses
 from numpy_grad_compiler.train_device import TrainStep
+from numpy_grad_compiler.training import GPUTrainer
 
 
 class FakeRing:
@@ -20,7 +26,7 @@ class FakeRing:
         self.ring = [None] * self.LOG
         self.reads = 0
 
-    def step(self):
+    def step(self, ins=None, lr=None):
         t = self.state["t"]
         self.ring[t % self.LOG] = float(t)       # the step's loss is its index
         self.state["t"] = t + 1
@@ -39,11 +45,13 @@ class FakeRing:
 
 
 def run_epochs(dev, steps_per_epoch, epochs=2):
+    """nami_train's loop: EpochLosses over the GPUTrainer wrapping the device."""
+    trainer = GPUTrainer(dev)
     out = []
     for _ in range(epochs):
-        log = EpochLosses(dev)
+        log = EpochLosses(trainer)
         for _ in range(steps_per_epoch):
-            dev.step()
+            trainer.step(None, None, None)
             log.stepped()
         out.append(log.done(steps_per_epoch))
     return out
@@ -79,9 +87,17 @@ class TestEpochLosses(unittest.TestCase):
             ep0, ep1 = run_epochs(dev, n)
             self.assertEqual(ep1, [float(i) for i in range(n, 2 * n)], n)
 
+    def test_real_gpu_trainer_wrapper(self):
+        """Regression (nightly 2026-12-21): EpochLosses(GPUTrainer) must not
+        raise AttributeError, and must drain at TrainStep.LOG // 2."""
+        trainer = GPUTrainer(FakeRing())
+        self.assertEqual(trainer.LOG, TrainStep.LOG)
+        log = EpochLosses(trainer)
+        self.assertEqual(log.every, TrainStep.LOG // 2)
+
     def test_count_mismatch_still_raises(self):
         dev = FakeRing()
-        log = EpochLosses(dev)
+        log = EpochLosses(GPUTrainer(dev))
         dev.step()
         log.stepped()
         with self.assertRaises(RuntimeError):

@@ -158,6 +158,12 @@ class GPUTrainer:
     def __init__(self, dev, tg=None, backend=None):
         self.dev, self.tg, self.backend = dev, tg, backend
 
+    @property
+    def LOG(self):
+        """Steps the device keeps in its loss ring between losses() calls
+        (TrainStep.LOG); nami_train's EpochLosses drains every LOG // 2."""
+        return self.dev.LOG
+
     def step(self, ids, targets, w, *extra, lr=None, masks=None):
         if self.tg is None:
             ins = [ids, targets, w, *extra] + list(masks or [])
