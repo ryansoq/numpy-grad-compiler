@@ -16,3 +16,20 @@ opencl = ["pyopencl"]
 
 [tool.setuptools]
 packages = ["numpy_grad_compiler"]
+
+[tool.ruff]
+target-version = "py310"
+extend-exclude = [".deps", "runs", "scratch"]
+
+[tool.ruff.lint]
+# Lenient start: syntax errors (E9), pyflakes (F: undefined names, unused
+# imports/variables, ...) and flake8-bugbear (B). No style or format rules.
+select = ["E9", "F", "B"]
+ignore = [
+    "B905",  # zip() without strict=: the repo zips equal-length lists everywhere
+    "B007",  # unused loop variable: names kept for readability (e.g. `for k, v in ...`)
+    "B028",  # warnings.warn without stacklevel: messages are fine as they are
+    "B904",  # raise without `from` inside except: style
+    "B023",  # closure binds loop variable: every case is called inside the same iteration
+    "B006",  # mutable default: used deliberately to bind values in nested index functions
+]

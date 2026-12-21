@@ -135,7 +135,7 @@ class TestFallback(F32):
 
         g = trace(lambda x: (x + x).exp(), [Tensor(self.randn(3))])
         c = compile_graph(g, backend="numpy")
-        c.backend = Broken()
+        c.backend = Broken()  # pyright: ignore[reportAttributeAccessIssue]
         x = self.randn(3)
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")

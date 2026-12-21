@@ -26,15 +26,17 @@ def _candidates():
 
 
 def import_numpy_grad():
+    # `import numpy_grad.ops`: numpy_grad already imports ops (via nn); naming it
+    # here only lets type checkers see `ng.ops`.
     try:
-        import numpy_grad
+        import numpy_grad.ops
         return numpy_grad
     except ImportError:
         pass
     for p in _candidates():
         if (p / "numpy_grad").is_dir():
             sys.path.insert(0, str(p))
-            import numpy_grad
+            import numpy_grad.ops
             return numpy_grad
     raise ImportError("numpy_grad not found: set NUMPY_GRAD_PATH to a numpy-grad checkout")
 

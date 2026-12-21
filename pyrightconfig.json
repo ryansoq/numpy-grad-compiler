@@ -1,0 +1,32 @@
+{
+  "include": ["numpy_grad_compiler", "tests", "benchmarks"],
+  "exclude": [".deps", ".venv", "**/__pycache__", "runs", "scratch"],
+  "extraPaths": [".deps/numpy-grad"],
+  "pythonVersion": "3.10",
+  "typeCheckingMode": "basic",
+
+  "reportMissingImports": "warning",
+  "reportOptionalMemberAccess": "warning",
+  "reportOptionalSubscript": "warning",
+  "reportOptionalCall": "warning",
+  "reportOptionalIterable": "warning",
+
+  "executionEnvironments": [
+    {
+      "root": "tests",
+      "extraPaths": [".", ".deps/numpy-grad"],
+      "reportArgumentType": "warning",
+      "reportCallIssue": "warning"
+    },
+    {
+      "root": "benchmarks",
+      "extraPaths": [".", ".deps/numpy-grad", "benchmarks"],
+      "reportArgumentType": "warning",
+      "reportCallIssue": "warning"
+    },
+    {
+      "root": "numpy_grad_compiler",
+      "extraPaths": [".deps/numpy-grad"]
+    }
+  ]
+}

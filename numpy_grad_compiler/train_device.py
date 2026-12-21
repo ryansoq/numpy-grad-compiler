@@ -588,7 +588,7 @@ class TrainStep:
         self.share = share
         if share is not None and share.queue is not self.queue:
             raise ValueError("share: both TrainSteps must use the same queue")
-        self.state = share.state if share is not None else {"t": 0, "read_t": 0}
+        self.state: dict = share.state if share is not None else {"t": 0, "read_t": 0}
         self.track = list(track)
         self.grads = ir["grads"]
         self.param_order = list(param_order or [p["id"] for p in ir["params"]])
@@ -1110,10 +1110,10 @@ class TrainStep:
                 return []
             return bcast_idx(split_linear(bt, obatch) if obatch else [], ob)
 
-        def a_at(bt, m, r, sa=self.shapes[a]):
+        def a_at(bt, m, r, sa=self.shapes[a]):  # pyright: ignore[reportRedeclaration]
             return va.at(bidx(bt, sa) + ([r, m] if op == "matmul_tn" else [m, r]))
 
-        def b_at(bt, r, n, sb=self.shapes[b]):
+        def b_at(bt, r, n, sb=self.shapes[b]):  # pyright: ignore[reportRedeclaration]
             return vb.at(bidx(bt, sb) + ([n, r] if op == "matmul_nt" else [r, n]))
         nbatch = max(1, math.prod(obatch))
         if reduce_to is not None:            # sum over the batch inside the reduction
@@ -1244,7 +1244,7 @@ class TrainStep:
         cl, q = self.cl, self.queue
         slot = self.n_step % self.RING
         if self.stage_ev[slot] is not None:       # the copy out of this slot is done
-            self.stage_ev[slot].wait()
+            self.stage_ev[slot].wait()  # pyright: ignore[reportAttributeAccessIssue]
         views = self.stage_views[slot]
         if len(inputs) != len(self.ir["inputs"]):
             raise ValueError(f"graph takes {len(self.ir['inputs'])} inputs, got {len(inputs)}")

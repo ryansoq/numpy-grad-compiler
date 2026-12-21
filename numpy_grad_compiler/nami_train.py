@@ -43,7 +43,7 @@ from pathlib import Path
 import numpy as np
 
 from ._ng import ng                      # first: the compiler's numpy-grad wins
-from .training import TrainGraph
+from .training import GPUTrainer, TrainGraph
 
 GRAPH_T = (8, 16, 24, 32, 40, 48, 56, 64)
 BATCH = 8
@@ -64,7 +64,7 @@ class EpochLosses:
     ring every LOG // 2 steps, done() drains the rest. Epochs of at most
     LOG // 2 steps still read it once, at the end."""
 
-    def __init__(self, trainer):
+    def __init__(self, trainer: GPUTrainer):
         self.trainer = trainer
         self.every = max(1, trainer.LOG // 2)
         self.values, self.pending = [], 0
@@ -110,7 +110,7 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=9999)
     ap.add_argument("--repo", default=".", help="nami-lm checkout (default: cwd)")
     a = ap.parse_args(argv)
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")  # pyright: ignore[reportAttributeAccessIssue]
     repo = Path(a.repo).resolve()
     sys.path.insert(0, str(repo))
     import train as nami                  # nami-lm's train.py (module only; not run)
@@ -198,7 +198,7 @@ def main(argv=None):
             progress = min((epoch - warmup_epochs) / max(expected_epochs - warmup_epochs, 1), 1.0)
             cur_lr = lr * 0.5 * (1 + np.cos(np.pi * progress))
         cur_lr = max(cur_lr, lr * 0.0001)
-        sizes, log = [], EpochLosses(first)
+        sizes, log = [], EpochLosses(first)  # pyright: ignore[reportArgumentType]  (None only with no batches)
         epoch_buckets = sorted(buckets.keys())
         np.random.shuffle(epoch_buckets)
         for L in epoch_buckets:

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      # numpy-grad is not pip-installable: _ng.py finds it in .deps/numpy-grad.
+      - name: Fetch numpy-grad
+        run: git clone --depth 1 https://github.com/ryansoq/numpy-grad.git .deps/numpy-grad
+
+      # No pyopencl: the OpenCL/GPU tests skip themselves (NGC_TEST_OPENCL unset).
+      - name: Install
+        run: python -m pip install numpy ruff==0.17.8 pyright==1.1.414
+
+      - name: ruff
+        run: ruff check --output-format=github .
+
+      - name: pyright
+        run: pyright --pythonpath "$(which python)"
+
+      - name: tests (CPU)
+        run: python -m unittest discover -s tests -t .

@@ -312,7 +312,7 @@ class DeviceLogits:
         if backend == "opencl" and self.compiled.device is None:
             raise RuntimeError("the graph could not be planned on the OpenCL device")
         if self.compiled.device is not None:
-            self.name = f"opencl ({self.compiled.backend.device.name.strip()})"
+            self.name = f"opencl ({self.compiled.backend.device.name.strip()})"  # pyright: ignore[reportAttributeAccessIssue]
             if self.compiled.device.n_host:
                 raise RuntimeError(f"{self.compiled.device.n_host} node(s) would run on the host")
 
@@ -448,7 +448,7 @@ class KVCache:
                 raise RuntimeError("the decode graph could not be planned on the OpenCL device")
             if self.dev.n_host:
                 raise RuntimeError(f"{self.dev.n_host} node(s) would run on the host")
-            self.name = f"opencl kv ({self.compiled.backend.device.name.strip()})"
+            self.name = f"opencl kv ({self.compiled.backend.device.name.strip()})"  # pyright: ignore[reportAttributeAccessIssue]
         self.fresh = True                      # the device cache has not been uploaded yet
         self.pre = self._build_prefill(model, backend) if prefill else None
         if self.pre is not None:
@@ -499,9 +499,9 @@ class KVCache:
             for b, c in zip(bufs, self.cache):
                 cl.enqueue_copy(q, b, c)
             self.fresh = False
-        (logits,) = self.pre.step([ids, sel], read=[0])
+        (logits,) = self.pre.step([ids, sel], read=[0])  # pyright: ignore[reportAttributeAccessIssue]
         for j, dst in enumerate(bufs):
-            src = self.pre.buf(self.pre.ir["outputs"][1 + j])
+            src = self.pre.buf(self.pre.ir["outputs"][1 + j])  # pyright: ignore[reportAttributeAccessIssue]
             n = src.size                       # one slot's rows: the whole P = 1 output
             cl.enqueue_copy(q, dst, src, byte_count=n, dst_offset=slot * n)
         return logits[0, 0]
@@ -536,7 +536,7 @@ def generate_kv(kv, prompts, max_seq_len, eos_id, settings=None, on_step=None):
     0..fed-1. The logits row is used once the whole prompt is in. Same
     results as generate_many: the row at the last position is the same."""
     s = settings or gen_settings()
-    results = [None] * len(prompts)
+    results: list = [None] * len(prompts)
     todo = list(range(len(prompts)))[::-1]
     slots = [None] * kv.batch                    # [index, ids, n_prompt, steps, fed]
 
@@ -596,7 +596,7 @@ def generate_many(logits_fn, prompts, max_seq_len, eos_id, settings=None, on_ste
     """Greedy generation for many prompts, keeping logits_fn.batch slots busy.
     Returns the generated ids (prompt included) per prompt, like generate()."""
     s = settings or gen_settings()
-    results = [None] * len(prompts)
+    results: list = [None] * len(prompts)
     todo = list(range(len(prompts)))[::-1]
     active = []                                   # [index, ids, n_prompt, steps]
 
@@ -857,7 +857,7 @@ def exam_main(a):
 
 
 def main(argv=None):
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")  # pyright: ignore[reportAttributeAccessIssue]
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("exam", "chat"):

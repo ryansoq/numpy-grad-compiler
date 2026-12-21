@@ -145,10 +145,10 @@ class TestResponses(unittest.TestCase):
         self.assertEqual(call["type"], "function")
         self.assertTrue(call["id"].startswith("call_"))
         code, sse = srv.respond(req({"role": "user", "content": MAIL}, stream=True))
-        chunks = [json.loads(c[6:]) for c in sse.decode().split("\n\n") if c.startswith("data: {")]
+        chunks = [json.loads(c[6:]) for c in sse.decode().split("\n\n") if c.startswith("data: {")]  # pyright: ignore[reportAttributeAccessIssue]
         self.assertEqual(chunks[0]["choices"][0]["delta"]["tool_calls"][0]["index"], 0)
         self.assertEqual(chunks[1]["choices"][0]["finish_reason"], "tool_calls")
-        self.assertTrue(sse.decode().endswith("data: [DONE]\n\n"))
+        self.assertTrue(sse.decode().endswith("data: [DONE]\n\n"))  # pyright: ignore[reportAttributeAccessIssue]
         code, body = srv.respond(req({"role": "user", "content": "妳好"}, tools=()))
         self.assertEqual(body["choices"][0]["message"]["content"], fake_answer("妳好"))
         self.assertEqual(srv.respond({"messages": []})[0], 400)

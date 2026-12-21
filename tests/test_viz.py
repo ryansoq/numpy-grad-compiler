@@ -168,7 +168,7 @@ class TestProfile(VizCase):
         p = self.dir / "toy.bundle"
         save_bundle(g, p, name="toy")
         c = compile_bundle(p, "numpy", write=False)
-        c.device = FakeDevice()
+        c.device = FakeDevice()  # pyright: ignore[reportAttributeAccessIssue]
         with self.assertRaises(BundleError):
             profile_steps(c)
 

@@ -323,8 +323,8 @@ class Server:
 
 def main(argv=None):
     from .nami_lm import Chat
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8")  # pyright: ignore[reportAttributeAccessIssue]
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # pyright: ignore[reportAttributeAccessIssue]
     ap = argparse.ArgumentParser(description="OpenAI-compatible nami-lm on the GPU")
     ap.add_argument("model_dir")
     ap.add_argument("--host", default="127.0.0.1")

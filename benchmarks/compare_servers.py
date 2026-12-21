@@ -18,7 +18,7 @@ QS = ["Nami是誰？", "妳是誰？", "Kaspa是什麼？", "現在幾點？", "
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")  # pyright: ignore[reportAttributeAccessIssue]
     ap = argparse.ArgumentParser()
     ap.add_argument("--a", default="http://127.0.0.1:18808")
     ap.add_argument("--b", default="http://127.0.0.1:18809")

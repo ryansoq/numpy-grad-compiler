@@ -113,7 +113,7 @@ class TrainGraph:
                                     track=track, **_device_hp(hp)), self, backend)
 
 
-def _device_hp(hp):
+def _device_hp(hp) -> dict:
     return dict(lr=hp.get("lr", 1e-3), betas=hp.get("betas", (0.9, 0.999)),
                 eps=hp.get("eps", 1e-8), weight_decay=hp.get("weight_decay", 0.0),
                 max_norm=hp.get("max_norm"))
@@ -195,4 +195,4 @@ def numpy_grad_step(model, opt, ids, targets, w, max_norm=None, lr=None):
         opt.lr = lr
     opt.step()
     d = loss.data
-    return float(d.to_host() if hasattr(d, "to_host") else d)
+    return float(d.to_host() if hasattr(d, "to_host") else d)  # pyright: ignore[reportAttributeAccessIssue]

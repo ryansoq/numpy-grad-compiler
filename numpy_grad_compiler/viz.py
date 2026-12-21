@@ -16,7 +16,6 @@ read, not written, unless --compile / --profile ask for the compiled cache.
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 from .bundle import COMPILED_DIR, GRAPH, BundleError, read_manifest

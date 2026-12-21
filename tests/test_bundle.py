@@ -352,7 +352,7 @@ class TestPlan(BundleCase):
         self.assertEqual(len(kernels), fast.n_fused)
         for s in kernels:
             self.assertGreaterEqual(len(s["members"]), 2)
-            self.assertIn(f"def ", (p / "compiled" / "numpy" / "kernels.py").read_text())
+            self.assertIn("def ", (p / "compiled" / "numpy" / "kernels.py").read_text())
         text = dump_fusion_map(plan)
         self.assertIn(":silu + ", text)
         self.assertEqual(text, dump_fusion_map(fast))

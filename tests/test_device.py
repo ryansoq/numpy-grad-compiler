@@ -183,7 +183,7 @@ class TestDeviceGraph(unittest.TestCase):
     def test_nami_shaped_forward(self):
         model, ids = nami_shaped()
         g = trace(model, [ids], params=model)
-        prev = ng.set_default_dtype(np.float64)
+        ng.set_default_dtype(np.float64)
         try:
             y64 = model(ids).data
         finally:

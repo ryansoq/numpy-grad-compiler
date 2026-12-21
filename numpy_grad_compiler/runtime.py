@@ -188,6 +188,10 @@ def make_backend(name):
 class Compiled:
     """A validated, fused graph you can call like the original function."""
 
+    # Set by bundle.compile_bundle() (declared for type checkers; no runtime default):
+    manifest: dict
+    plan: dict
+
     def __init__(self, graph, backend=None, inplace=()):
         validate(graph.ir)
         name = backend or os.environ.get("NGC_BACKEND", "auto")

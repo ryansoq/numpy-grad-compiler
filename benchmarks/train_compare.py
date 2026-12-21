@@ -72,7 +72,7 @@ def run(a):
                 if session and k % 50 == 49:
                     session.check()
             if a.impl == "compiler-gpu":
-                losses = tr.losses()
+                losses = tr.losses()  # pyright: ignore[reportAttributeAccessIssue]
             params = tr.param_values()
         else:
             prev = ng.set_default_dtype(np.float32)

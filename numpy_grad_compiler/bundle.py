@@ -33,7 +33,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import shutil
 import sys
 import time
@@ -107,7 +106,7 @@ def _outputs_desc(ir):
         if o in nodes:      # every op result is a float in the graph's dtype
             out.append({"id": o, "shape": list(nodes[o]["shape"]), "dtype": ir["dtype"]})
         else:
-            dtype, shape = _desc_dtype(ir, o)
+            dtype, shape = _desc_dtype(ir, o)  # pyright: ignore[reportGeneralTypeIssues]
             out.append({"id": o, "shape": list(shape), "dtype": dtype})
     return out
 

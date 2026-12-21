@@ -86,6 +86,11 @@ def named_params(obj, prefix=""):
 class Graph:
     """The result of trace(): the IR (pure JSON data) plus the arrays it needs."""
 
+    # Set after __init__ (declared for type checkers; no runtime default):
+    dropout_inputs: list    # by trace()
+    manifest: dict          # by bundle.load_bundle()
+    path: object            # by bundle.load_bundle()
+
     def __init__(self, ir: dict, values: dict, outputs: list):
         self.ir = ir              # JSON-able dict
         self.values = values      # id -> np.ndarray for params and consts
